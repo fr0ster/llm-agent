@@ -479,6 +479,8 @@ Lockstep release with the 30.9.0 line: dialogue plan enforcement — scope chang
 
 ## Unreleased
 
+- **llm-agent-libs**: render retrieved history chronologically with turn timestamps in the deployment time zone, preserving chunk order and recency-based budget selection. Delimit the current request from retrieved context and planner notes, and allow calendar date arithmetic without treating request time as a precise clock.
+
 - **llm-agent-libs**: reject reopening steps with active attempts, invalidate checker evidence on reopening, and enforce current successful work on checker events. Restore legacy success markers from completed task records and preserve unchanged legacy done steps.
 
 ## 30.8.1

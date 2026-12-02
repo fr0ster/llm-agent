@@ -441,6 +441,14 @@ test('wait-mode completion wake keeps planner and both worker roles on request t
 });
 
 test('planner and library-configured dialogue worker guidance contains no timestamp', async () => {
+  assert.match(
+    REQUEST_TIME_GUIDANCE,
+    /You may compute calendar dates and differences between dates \(days until or since a date\)/,
+  );
+  assert.match(
+    REQUEST_TIME_GUIDANCE,
+    /do not infer the exact current time or seconds or minutes elapsed since the request started/,
+  );
   assert.ok(DIALOGUE_PLANNER_SYSTEM.includes(REQUEST_TIME_GUIDANCE));
   assert.ok(!DIALOGUE_PLANNER_SYSTEM.includes('[request time]'));
   for (const role of ['executor', 'audit']) {

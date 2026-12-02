@@ -18,7 +18,11 @@ import {
 } from '@mcp-abap-adt/llm-agent';
 
 import { ToolResponseRound } from '../pipeline/handlers/tool-response-round.js';
-import { validateTimeZone, withRequestTime } from './request-time.js';
+import {
+  formatTimestamp,
+  validateTimeZone,
+  withRequestTime,
+} from './request-time.js';
 
 // ---------------------------------------------------------------------------
 // Config
@@ -100,7 +104,7 @@ function historyTimestamp(result: RagResult): number | undefined {
       : typeof value === 'string'
         ? Date.parse(value)
         : NaN;
-  return Number.isFinite(timestamp) ? timestamp : undefined;
+  return Number.isFinite(new Date(timestamp).getTime()) ? timestamp : undefined;
 }
 
 function historyTurnKey(result: RagResult): string | undefined {
@@ -111,9 +115,15 @@ function historyTurnKey(result: RagResult): string | undefined {
   return undefined;
 }
 
-/** Group explicit turns before sorting so interleaved chunks stay together. */
-function sortHistory(results: RagResult[]): RagResult[] {
-  type Turn = { timestamp: number | undefined; chunks: RagResult[] };
+type Turn = { timestamp: number | undefined; chunks: RagResult[] };
+
+/**
+ * Group explicit turns before sorting so interleaved chunks stay together.
+ * Render dated turns oldest first; undated turns follow in retrieval order.
+ * Ties retain retrieval order. Budget selection uses newest first instead,
+ * retaining the same tie and undated ordering.
+ */
+function sortHistory(results: RagResult[], newestFirst = false): Turn[] {
   const turns: Turn[] = [];
   const turnsById = new Map<string, Turn>();
   for (const result of results) {
@@ -131,34 +141,37 @@ function sortHistory(results: RagResult[]): RagResult[] {
       if (key !== undefined) turnsById.set(key, newTurn);
     }
   }
-  return turns
-    .sort((a, b) => {
-      if (a.timestamp === undefined) return b.timestamp === undefined ? 0 : 1;
-      if (b.timestamp === undefined) return -1;
-      return b.timestamp - a.timestamp;
-    })
-    .flatMap((turn) =>
-      turn.chunks.sort((a, b) => {
-        const left = a.metadata.chunkIndex;
-        const right = b.metadata.chunkIndex;
-        return (
-          (typeof left === 'number' ? left : 0) -
-          (typeof right === 'number' ? right : 0)
-        );
-      }),
-    );
+  for (const turn of turns) {
+    turn.chunks.sort((a, b) => {
+      const left = a.metadata.chunkIndex;
+      const right = b.metadata.chunkIndex;
+      return (
+        (typeof left === 'number' ? left : 0) -
+        (typeof right === 'number' ? right : 0)
+      );
+    });
+  }
+  return turns.sort((a, b) => {
+    if (a.timestamp === undefined) return b.timestamp === undefined ? 0 : 1;
+    if (b.timestamp === undefined) return -1;
+    return newestFirst ? b.timestamp - a.timestamp : a.timestamp - b.timestamp;
+  });
 }
 
 /** Single RagResult → "- <text> [score: 0.92]" (provenance) or "- <text>" */
-function formatRagEntry(r: RagResult, provenance: boolean): string {
+function formatRagEntry(
+  r: RagResult,
+  provenance: boolean,
+  timeTag = '',
+): string {
   const tag =
     typeof r.metadata.trust === 'number'
       ? `${formatTrustTag(typeof r.metadata.source === 'string' ? r.metadata.source : undefined, r.metadata.trust)} `
       : '';
   if (provenance) {
-    return `- ${tag}${r.text} [score: ${r.score.toFixed(2)}]`;
+    return `- ${timeTag}${tag}${r.text} [score: ${r.score.toFixed(2)}]`;
   }
-  return `- ${tag}${r.text}`;
+  return `- ${timeTag}${tag}${r.text}`;
 }
 
 /** Header + entries → "## Header\n- e1\n- e2" or '' if entries empty */
@@ -184,6 +197,7 @@ function buildRequestContent(
   ragResults: Record<string, RagResult[]>,
   provenance: boolean,
   sectionHeaders: Record<string, string>,
+  timeZone: string,
   recentActions?: string[],
 ): string {
   const sections: string[] = [];
@@ -192,7 +206,15 @@ function buildRequestContent(
     const header = sectionHeaders[key] ?? titleCase(key);
     const section = buildSection(
       header,
-      results.map((r) => formatRagEntry(r, provenance)),
+      key === 'history'
+        ? sortHistory(results).flatMap(({ timestamp, chunks }) => {
+            const timeTag =
+              timestamp === undefined
+                ? '[history time unavailable] '
+                : `[history time] ${formatTimestamp(timestamp, timeZone)} `;
+            return chunks.map((r) => formatRagEntry(r, provenance, timeTag));
+          })
+        : results.map((r) => formatRagEntry(r, provenance)),
     );
     if (section) sections.push(section);
   }
@@ -205,7 +227,9 @@ function buildRequestContent(
     if (section) sections.push(section);
   }
 
-  return sections.join('\n\n');
+  return sections.length
+    ? `${sections.join('\n\n')}\n\n## Current Request\n`
+    : '';
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +246,7 @@ function applyTokenBudget(
   maxTokens: number,
   provenance: boolean,
   sectionHeaders: Record<string, string>,
+  timeZone: string,
   recentActions?: string[],
 ): Record<string, RagResult[]> {
   const mutableResults: Record<string, RagResult[]> = {};
@@ -236,6 +261,7 @@ function applyTokenBudget(
       mutableResults,
       provenance,
       sectionHeaders,
+      timeZone,
       recentActions,
     );
     return actionTokens + estimateTokens(content);
@@ -314,7 +340,7 @@ export class ContextAssembler implements IContextAssembler {
       for (const [key, results] of textContextEntries(retrieved.ragResults)) {
         sortedResults[key] =
           key === 'history'
-            ? sortHistory(results)
+            ? sortHistory(results, true).flatMap((turn) => turn.chunks)
             : [...results].sort((a, b) => b.score - a.score);
       }
       let finalResults = sortedResults;
@@ -326,6 +352,7 @@ export class ContextAssembler implements IContextAssembler {
           this.maxTokens,
           this.includeProvenance,
           this.sectionHeaders,
+          this.timeZone,
           retrieved.recentActions,
         );
       }
@@ -334,6 +361,7 @@ export class ContextAssembler implements IContextAssembler {
         finalResults,
         this.includeProvenance,
         this.sectionHeaders,
+        this.timeZone,
         retrieved.recentActions,
       );
       const messages: Message[] = [];
@@ -402,9 +430,13 @@ export class ContextAssembler implements IContextAssembler {
         if (index >= 0)
           messages[index] = {
             ...messages[index],
-            content: `${requestContent}\n\n${messages[index].content}`,
+            content: `${requestContent}${messages[index].content}`,
           };
-        else messages.push({ role: 'user', content: requestContent });
+        else
+          messages.push({
+            role: 'user',
+            content: `${requestContent}${action.text}`,
+          });
       }
 
       return {

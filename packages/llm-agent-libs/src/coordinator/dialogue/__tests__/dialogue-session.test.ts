@@ -242,7 +242,7 @@ test('send answers in scope, records plan, forwards options and preserves user N
       async process(messages, opts) {
         assert.equal(
           messages.at(-1)?.content,
-          '[request time] 1970-01-01 00:00 +00:00 (UTC)\n[plan] status: active\nnone\nhello',
+          '[request time] 1970-01-01 00:00 +00:00 (UTC)\n[plan] status: active\nnone\n\n## Current Request\nhello',
         );
 
         assert.equal(opts.signal, signal);
@@ -673,7 +673,7 @@ test('plan tool state is injected before the last input, survives trimming and r
 
   assert.equal(
     inputs[0].at(-1)?.content,
-    '[request time] 1970-01-01 00:00 +00:00 (UTC)\n[plan] status: active\nnone\nset',
+    '[request time] 1970-01-01 00:00 +00:00 (UTC)\n[plan] status: active\nnone\n\n## Current Request\nset',
   );
 
   for (let i = 0; i < 105; i++) await s.send(`next ${i}`);
@@ -1085,7 +1085,7 @@ test('legacy unlinked tasks do not introduce a separate tasks view', async () =>
 
         assert.equal(
           note,
-          '[request time] 1970-01-01 00:00 +00:00 (UTC)\n[plan] status: active\nnone\nboard',
+          '[request time] 1970-01-01 00:00 +00:00 (UTC)\n[plan] status: active\nnone\n\n## Current Request\nboard',
         );
 
         return { ok: true, value: { content: 'ok' } };

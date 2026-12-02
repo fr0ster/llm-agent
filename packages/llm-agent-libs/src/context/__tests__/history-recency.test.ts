@@ -20,6 +20,17 @@ async function request(
   return message.content;
 }
 
+const requestSuffix = '\n\n## Current Request\nHi';
+const oldTime = '[history time] 2026-01-01 00:00 +00:00 (UTC)';
+const newTime = '[history time] 2026-01-02 00:00 +00:00 (UTC)';
+const newestTime = '[history time] 2026-01-03 00:00 +00:00 (UTC)';
+const undated = '[history time unavailable]';
+const oldEntries = `- ${oldTime} old-0\n- ${oldTime} old-1`;
+const newEntries = `- ${newTime} new-0\n- ${newTime} new-1`;
+const historyHeader = '## Relevant History\n';
+const budgetFor = (context: string): number =>
+  1 + Math.ceil(`${context}\n\n## Current Request\n`.length / 4);
+
 const history: RagResult[] = [
   {
     text: 'old-1',
@@ -55,13 +66,56 @@ const history: RagResult[] = [
   },
 ];
 
-it('renders history by recency with contiguous chunks in chunk order without mutating retrieval', async () => {
-  const original = structuredClone(history);
+it('renders history oldest first with contiguous chunks in chunk order without mutating retrieval', async () => {
+  const retrieved = [history[1], history[0], history[3], history[2]];
+  const original = structuredClone(retrieved);
   assert.equal(
-    await request({ history }),
-    '## Relevant History\n- new-0\n- new-1\n- old-0\n- old-1\n\nHi',
+    await request({ history: retrieved }),
+    `${historyHeader}${oldEntries}\n${newEntries}${requestSuffix}`,
   );
-  assert.deepEqual(history, original);
+  assert.deepEqual(retrieved, original);
+});
+
+it('uses the request time zone for history and preserves trust and provenance', async () => {
+  const result = await new ContextAssembler({
+    timeZone: 'Asia/Tbilisi',
+    includeProvenance: true,
+  }).assemble(
+    { type: 'action', text: 'Hi' },
+    {
+      ragResults: {
+        history: [
+          {
+            text: 'first chunk',
+            score: 0.9,
+            metadata: {
+              turnId: 'turn',
+              chunkIndex: 0,
+              trust: 3,
+              source: 'session:turn',
+            },
+          },
+          {
+            text: 'second chunk',
+            score: 0.8,
+            metadata: {
+              turnId: 'turn',
+              chunkIndex: 1,
+              createdAt: '2026-01-01T23:59:59Z',
+            },
+          },
+        ],
+      },
+      tools: [],
+    },
+    [],
+    { requestStartedAt: Date.parse('2026-01-02T01:05:59Z') },
+  );
+  assert.ok(result.ok);
+  assert.equal(
+    result.value.find((message) => message.role === 'user')?.content,
+    '[request time] 2026-01-02 05:05 +04:00 (Asia/Tbilisi)\n\n## Relevant History\n- [history time] 2026-01-02 03:59 +04:00 (Asia/Tbilisi) [source: session:turn; trust 3] first chunk [score: 0.90]\n- [history time] 2026-01-02 03:59 +04:00 (Asia/Tbilisi) second chunk [score: 0.80]\n\n## Current Request\nHi',
+  );
 });
 
 it('preserves store order for equal timestamps without turnId and for undated records', async () => {
@@ -84,18 +138,17 @@ it('preserves store order for equal timestamps without turnId and for undated re
         { text: 'undated-last', score: 1, metadata: {} },
       ],
     }),
-    '## Relevant History\n- chunk-1\n- chunk-0\n- older\n- undated-first\n- invalid-date\n- undated-last\n\nHi',
+    `${historyHeader}- ${oldTime} older\n- ${newTime} chunk-1\n- ${newTime} chunk-0\n- ${undated} undated-first\n- ${undated} invalid-date\n- ${undated} undated-last${requestSuffix}`,
   );
 });
 
 it('evicts complete oldest turns before touching the newest chunks', async () => {
   // One entry over the full budget must remove both chunks of the oldest turn.
-  const fullContent = '## Relevant History\n- new-0\n- new-1\n- old-0\n- old-1';
-  const budget =
-    Math.ceil('Hi'.length / 4) + Math.ceil(fullContent.length / 4) - 1;
+  const fullContent = `${historyHeader}${oldEntries}\n${newEntries}`;
+  const budget = budgetFor(fullContent) - 1;
   assert.equal(
     await request({ history }, budget),
-    '## Relevant History\n- new-0\n- new-1\n\nHi',
+    `${historyHeader}${newEntries}${requestSuffix}`,
   );
   assert.equal(await request({ history }, 1), 'Hi');
 });
@@ -113,9 +166,11 @@ it('evicts independent records and undated entries from the tail', async () => {
     score: 1,
     metadata: { createdAt: undefined, chunkIndex: undefined },
   });
-  const kept = '## Relevant History\n- new-1\n- new-0';
-  const budget = 1 + Math.ceil(kept.length / 4);
-  assert.equal(await request({ history: entries }, budget), `${kept}\n\nHi`);
+  const kept = `${historyHeader}- ${newTime} new-1\n- ${newTime} new-0`;
+  assert.equal(
+    await request({ history: entries }, budgetFor(kept)),
+    `${kept}${requestSuffix}`,
+  );
 });
 
 it('evicts unchunked turns with identical timestamps independently', async () => {
@@ -123,10 +178,10 @@ it('evicts unchunked turns with identical timestamps independently', async () =>
     { text: 'first', score: 0, metadata: { createdAt: 1767312000000 } },
     { text: 'second', score: 1, metadata: { createdAt: 1767312000000 } },
   ];
-  const kept = '## Relevant History\n- first';
+  const kept = `${historyHeader}- ${newTime} first`;
   assert.equal(
-    await request({ history: entries }, 1 + Math.ceil(kept.length / 4)),
-    `${kept}\n\nHi`,
+    await request({ history: entries }, budgetFor(kept)),
+    `${kept}${requestSuffix}`,
   );
 });
 
@@ -146,19 +201,20 @@ it('orders mixed turns stably and evicts whole groups oldest first', async () =>
     },
     { text: 'newest', score: 0, metadata: { createdAt: 1767398400000 } },
   ];
-  const kept = '## Relevant History\n- newest\n- chunk-0\n- chunk-1';
+  const chunked = `- ${newTime} chunk-0\n- ${newTime} chunk-1`;
+  const newest = `- ${newestTime} newest`;
+  const kept = `${historyHeader}${chunked}\n${newest}`;
   assert.equal(
     await request({ history: entries }),
-    `${kept}\n- single\n- older\n\nHi`,
+    `${historyHeader}- ${oldTime} older\n${chunked}\n- ${newTime} single\n${newest}${requestSuffix}`,
   );
   assert.equal(
-    await request({ history: entries }, 1 + Math.ceil(kept.length / 4)),
-    `${kept}\n\nHi`,
+    await request({ history: entries }, budgetFor(kept)),
+    `${kept}${requestSuffix}`,
   );
-  const newest = '## Relevant History\n- newest';
   assert.equal(
-    await request({ history: entries }, 1 + Math.ceil(kept.length / 4) - 1),
-    `${newest}\n\nHi`,
+    await request({ history: entries }, budgetFor(kept) - 1),
+    `${historyHeader}${newest}${requestSuffix}`,
   );
 });
 
@@ -167,14 +223,17 @@ it('keeps other sections score-ordered and evicts their lowest scores first', as
     { text: 'low', score: 0.1, metadata: { createdAt: '2026-01-03' } },
     { text: 'high', score: 0.9, metadata: { createdAt: '2026-01-01' } },
   ];
-  assert.equal(await request({ facts }), '## Known Facts\n- high\n- low\n\nHi');
+  assert.equal(
+    await request({ facts }),
+    `## Known Facts\n- high\n- low${requestSuffix}`,
+  );
   const kept = '## Known Facts\n- high';
   assert.equal(
-    await request({ facts }, 1 + Math.ceil(kept.length / 4)),
-    `${kept}\n\nHi`,
+    await request({ facts }, budgetFor(kept)),
+    `${kept}${requestSuffix}`,
   );
   assert.equal(
     await request({ history, facts }),
-    '## Relevant History\n- new-0\n- new-1\n- old-0\n- old-1\n\n## Known Facts\n- high\n- low\n\nHi',
+    `${historyHeader}${oldEntries}\n${newEntries}\n\n## Known Facts\n- high\n- low${requestSuffix}`,
   );
 });
