@@ -133,10 +133,28 @@ test('builder preserves fresh messages, omits empty blocks, adds notes and does 
   assert.deepEqual(project(open), open.transcript);
   assert.deepEqual(
     builder.build({ open, memory: [], knowledge: [], notes: ['[plan] none'] }),
-    [{ role: 'user', content: '[plan] none\nfirst' }],
+    [{ role: 'user', content: '[plan] none\n\n## Current Request\nfirst' }],
   );
   assert.deepEqual(open, before);
   assert.deepEqual(builder.build({ memory: [], knowledge: [], notes: [] }), []);
+});
+
+test('builder delimits a request after retrieved knowledge even without plan notes', () => {
+  assert.deepEqual(
+    builder.build({
+      open: record(),
+      memory: [],
+      knowledge: [{ collection: 'kb', id: 'one', text: 'Retrieved guidance' }],
+      notes: [],
+    }),
+    [
+      {
+        role: 'user',
+        content:
+          '[planning knowledge]\n(kb/one) Retrieved guidance\n[/planning knowledge]\n\n## Current Request\nfirst',
+      },
+    ],
+  );
 });
 
 test('projection preserves assistant replies and user inputs verbatim', () => {
@@ -422,7 +440,7 @@ test('conversation mode uses raw merged history and bypasses custom builder', as
         const expected = structuredClone(raw);
         const last = expected.at(-1);
         if (last)
-          last.content = `[request time] 2026-10-29 15:39 +00:00 (UTC)\n[plan] status: active\nnone\n${last.content}`;
+          last.content = `[request time] 2026-10-29 15:39 +00:00 (UTC)\n[plan] status: active\nnone\n\n## Current Request\n${last.content}`;
         assert.deepEqual(messages, expected);
         return { ok: true, value: { content: 'reply' } };
       },

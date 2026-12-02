@@ -2,10 +2,15 @@ import type { Message } from '@mcp-abap-adt/llm-agent';
 
 /** Static guidance shared by planner and worker system prompts. */
 export const REQUEST_TIME_GUIDANCE =
-  'The context gives the time the request started. Use it for dates and as a rough "now"; it is not a clock; do not reason about exact time or elapsed durations from it. Never invent dates; when a date is needed, use this one.';
+  'The context gives the time the request started. Use it for dates and as a rough "now". You may compute calendar dates and differences between dates (days until or since a date). It is not a precise clock: do not infer the exact current time or seconds or minutes elapsed since the request started. Never invent dates; when the current date is needed, use this one.';
 
 /** Format the existing request timestamp to minute precision in a deployment zone. */
 export function formatRequestTime(openedAt: number, timeZone = 'UTC'): string {
+  return `[request time] ${formatTimestamp(openedAt, timeZone)}`;
+}
+
+/** Shared minute-precision timestamp format for request and history times. */
+export function formatTimestamp(timestamp: number, timeZone: string): string {
   const formatter = new Intl.DateTimeFormat('en-GB', {
     timeZone,
     year: 'numeric',
@@ -16,7 +21,7 @@ export function formatRequestTime(openedAt: number, timeZone = 'UTC'): string {
     hourCycle: 'h23',
     timeZoneName: 'longOffset',
   });
-  const parts = formatter.formatToParts(openedAt);
+  const parts = formatter.formatToParts(timestamp);
   const part = (type: Intl.DateTimeFormatPartTypes): string => {
     const value = parts.find((entry) => entry.type === type)?.value;
     if (value === undefined)
@@ -24,7 +29,7 @@ export function formatRequestTime(openedAt: number, timeZone = 'UTC'): string {
     return value;
   };
   const offset = part('timeZoneName').replace('GMT', '') || '+00:00';
-  return `[request time] ${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')} ${offset} (${timeZone})`;
+  return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')} ${offset} (${timeZone})`;
 }
 
 /** Validate the deployment zone before loading session state. */

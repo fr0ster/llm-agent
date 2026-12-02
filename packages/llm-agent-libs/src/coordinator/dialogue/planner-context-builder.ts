@@ -115,7 +115,7 @@ export class DefaultPlannerContextBuilder implements IPlannerContextBuilder {
     }
     const last = messages.at(-1);
     if (last && input.notes.length)
-      last.content = `${input.notes.join('\n')}\n${last.content}`;
+      last.content = `${input.notes.join('\n')}${last.role === 'user' ? '\n\n## Current Request\n' : '\n'}${last.content}`;
     // Older persisted transcripts can still contain storage truncation markers.
     const storageElided = transcript.some((message) =>
       /\[(?:stored cut:|dropped) /.test(message.content ?? ''),
@@ -126,8 +126,14 @@ export class DefaultPlannerContextBuilder implements IPlannerContextBuilder {
         (entry) => entry.requestId !== record.id || storageElided,
       ),
     });
-    if (blocks.length && messages[0])
-      messages[0].content = `${blocks.join('\n')}\n${messages[0].content}`;
+    if (blocks.length && messages[0]) {
+      const first = messages[0];
+      const separator =
+        first.role === 'user' && (first !== last || !input.notes.length)
+          ? '\n\n## Current Request\n'
+          : '\n';
+      first.content = `${blocks.join('\n')}${separator}${first.content}`;
+    }
     return messages;
   }
 }

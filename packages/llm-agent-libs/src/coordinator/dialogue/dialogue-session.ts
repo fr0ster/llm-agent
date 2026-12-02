@@ -1127,7 +1127,7 @@ export class DialogueSession {
           const last = messages.at(-1);
           const line = formatRequestTime(request.openedAt, this.opts.timeZone);
           if (last)
-            last.content = `${line}\n${notes.join('\n')}\n${last.content}`;
+            last.content = `${line}\n${notes.join('\n')}${last.role === 'user' ? '\n\n## Current Request\n' : '\n'}${last.content}`;
           else messages.push({ role: 'user', content: line });
         } else {
           const line = formatRequestTime(request.openedAt, this.opts.timeZone);

@@ -180,7 +180,10 @@ describe('ContextAssembler — all sections', () => {
 
     const userMsg = r.value.find((m) => m.role === 'user');
     assert.ok(userMsg);
-    assert.ok(userMsg.content.endsWith(ACTION.text));
+    assert.equal(
+      userMsg.content,
+      `## Known Facts\n- Fact A\n\n## Feedback\n- Feedback B\n\n## Current State\n- State C\n\n## Current Request\n${ACTION.text}`,
+    );
   });
 });
 
@@ -379,7 +382,10 @@ describe('ContextAssembler — snapshot', () => {
     assert.ok(!r.value[0].content.includes('## Available Tools'));
 
     assert.equal(r.value[1].role, 'user');
-    assert.ok(r.value[1].content.endsWith('Calculate 2+2.'));
+    assert.equal(
+      r.value[1].content,
+      '## Known Facts\n- Math is universal [score: 0.95]\n\n## Current Request\nCalculate 2+2.',
+    );
 
     assert.equal(r.value[2].role, 'assistant');
     assert.equal(r.value[3].role, 'tool');
@@ -608,6 +614,9 @@ describe('ContextAssembler — recent actions', () => {
     assert.ok(request.content.includes('## Recent Actions'));
     assert.ok(request.content.includes('Created class ZCL_TEST'));
     assert.ok(request.content.includes('Added method GET_DATA'));
+    assert.ok(
+      request.content.endsWith(`\n\n## Current Request\n${ACTION.text}`),
+    );
   });
 
   it('no ## Recent Actions when recentActions empty', async () => {
@@ -630,6 +639,45 @@ describe('ContextAssembler — recent actions', () => {
 // ---------------------------------------------------------------------------
 
 describe('ContextAssembler — relevant history from RAG', () => {
+  it('delimits only the newest user message and leaves interleaved tool exchanges unchanged', async () => {
+    const assembler = new ContextAssembler();
+    const history = [
+      { role: 'user' as const, content: 'Earlier user message' },
+      makeToolRecord('search', 'prior tool output'),
+      { role: 'user' as const, content: ACTION.text },
+    ];
+    const original = structuredClone(history);
+    const baseline = await assembler.assemble(ACTION, EMPTY, history);
+    const result = await assembler.assemble(
+      ACTION,
+      { ragResults: { history: [makeFact('Retrieved turn', 1)] }, tools: [] },
+      history,
+    );
+    assert.ok(baseline.ok && result.ok);
+    assert.deepEqual(result.value.slice(0, -1), baseline.value.slice(0, -1));
+    assert.deepEqual(result.value.at(-1), {
+      role: 'user',
+      content: `## Relevant History\n- [history time unavailable] Retrieved turn\n\n## Current Request\n${ACTION.text}`,
+    });
+    assert.deepEqual(history, original);
+  });
+
+  it('includes the current action when context is present but history contains no user message', async () => {
+    const result = await new ContextAssembler().assemble(
+      ACTION,
+      { ragResults: { history: [makeFact('Retrieved turn', 1)] }, tools: [] },
+      [{ role: 'assistant', content: 'Earlier reply' }],
+    );
+    assert.ok(result.ok);
+    assert.deepEqual(result.value.slice(1), [
+      { role: 'assistant', content: 'Earlier reply' },
+      {
+        role: 'user',
+        content: `## Relevant History\n- [history time unavailable] Retrieved turn\n\n## Current Request\n${ACTION.text}`,
+      },
+    ]);
+  });
+
   it('injects ## Relevant History from history RAG store', async () => {
     const assembler = new ContextAssembler();
     const r = await assembler.assemble(

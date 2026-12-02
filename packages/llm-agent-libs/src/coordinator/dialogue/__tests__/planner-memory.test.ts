@@ -400,7 +400,16 @@ test('builder escapes retrieved data, labels semantic excerpts and includes labe
   assert.match(content, /&#91;\/session memory&#93;/);
   assert.match(content, /\(a\/1\)/);
   assert.match(content, /\(b\/2\)/);
-  assert.ok(content.length <= 400 + '\n\n[plan] none\ninput'.length);
+  assert.ok(
+    content.length <=
+      400 + '\n\n[plan] none\n\n## Current Request\ninput'.length,
+  );
+  assert.ok(
+    content.endsWith(
+      '[/session memory]\n[plan] none\n\n## Current Request\ninput',
+    ),
+  );
+  assert.equal(content.split('## Current Request').length, 2);
   assert.deepEqual(input, before);
 });
 

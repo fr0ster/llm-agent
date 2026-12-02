@@ -32,7 +32,7 @@ const toolResults: RagResult[] = [
   },
 ];
 
-for (const maxTokens of [undefined, 7, 1]) {
+for (const maxTokens of [undefined, 12, 1]) {
   it(`excludes the reserved tools store from text and budget (${maxTokens})`, async () => {
     const assembler = new ContextAssembler({
       maxTokens,
@@ -62,7 +62,10 @@ for (const maxTokens of [undefined, 7, 1]) {
     assert.ok(!request.content.includes('Tool Catalogue'));
     assert.ok(!request.content.includes('Tool: search'));
     if (maxTokens !== 1) {
-      assert.equal(request.content, '## Known Facts\n- Fact A\n\nHi');
+      assert.equal(
+        request.content,
+        '## Known Facts\n- Fact A\n\n## Current Request\nHi',
+      );
     } else {
       assert.equal(request.content, 'Hi');
     }
@@ -78,7 +81,10 @@ it('preserves custom text stores and excludes tools even without selected defini
   assert.ok(result.ok);
   const request = result.value.find((message) => message.role === 'user');
   assert.ok(request);
-  assert.equal(request.content, '## Tool Notes\n- Fact A\n\nHi');
+  assert.equal(
+    request.content,
+    '## Tool Notes\n- Fact A\n\n## Current Request\nHi',
+  );
 });
 
 for (const pipeline of [false, true]) {
