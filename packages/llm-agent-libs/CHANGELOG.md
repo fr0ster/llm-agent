@@ -1,5 +1,11 @@
 # @mcp-abap-adt/llm-agent-libs
 
+## 38.3.2
+
+### Patch Changes
+
+- Render retrieved history chronologically, each turn with its time; budget selection still keeps the newest turns. Delimit the current request from retrieved context with a `## Current Request` header on every path. Allow calendar date arithmetic; the request time is still not a precise clock.
+
 ## 38.3.1
 
 ### Patch Changes
@@ -478,8 +484,6 @@ Lockstep release with the 30.9.1 line: dialogue plans no longer stall in `checki
 Lockstep release with the 30.9.0 line: dialogue plan enforcement — scope changes need user consent, batch steps carry items with a mandatory counted check, optional `maxItemsPerStep`, worker tool-budget reporting, idle active plans get corrective turns, and general done invariants — changes in `llm-agent`, `llm-agent-libs` and `llm-agent-server-libs`; other packages are unchanged. See the root CHANGELOG.
 
 ## Unreleased
-
-- **llm-agent-libs**: render retrieved history chronologically with turn timestamps in the deployment time zone, preserving chunk order and recency-based budget selection. Delimit the current request from retrieved context and planner notes, and allow calendar date arithmetic without treating request time as a precise clock.
 
 - **llm-agent-libs**: reject reopening steps with active attempts, invalidate checker evidence on reopening, and enforce current successful work on checker events. Restore legacy success markers from completed task records and preserve unchanged legacy done steps.
 
