@@ -325,3 +325,13 @@ Deploy the seven tables and three foreign keys listed under [Deploying the table
 shipped `.hdiconfig` table and constraint plugins into your deployment configuration. Migration
 skips DDL for existing tables. Role deletion, assignment and binding lock the same
 role row in a pinned transaction. Custom clients must supply `HanaClient.transaction`.
+
+## Ordered record reads
+
+`HanaVectorRag.readOrdered` implements the core `IRagOrderedReader` contract
+in both table layouts. It selects primary fragments only and uses
+`JSON_VALUE(... RETURNING NVARCHAR(5000))` on canonical UTC ISO
+`metadata.createdAt`, with a timestamp/ID keyset cursor and binary ID
+comparison. The database applies ordering, caller scope, filters and limit;
+no collection scan or client-side sort is required. Undated records come
+last in both directions.

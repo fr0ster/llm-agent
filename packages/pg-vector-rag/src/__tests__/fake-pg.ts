@@ -62,6 +62,11 @@ function answer(
   }
   if (sql.startsWith('CREATE EXTENSION') || sql.startsWith('ALTER TABLE'))
     return NONE;
+  const index = sql.match(/^CREATE INDEX IF NOT EXISTS "[^"]+" ON "([^"]+)" /);
+  if (index) {
+    requireTable(fake, index[1]);
+    return NONE;
+  }
   const create = sql.match(/^CREATE TABLE (IF NOT EXISTS )?"([^"]+)"/);
   if (create) {
     const [, ifNotExists, table] = create;

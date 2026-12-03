@@ -1,10 +1,21 @@
-import type { RagIdentityFilter, RagScanFilter } from '@mcp-abap-adt/llm-agent';
+import type {
+  RagIdentityFilter,
+  RagOrderedKey,
+  RagOrderedReadParams,
+  RagScanFilter,
+} from '@mcp-abap-adt/llm-agent';
 import { createTableSql, quoteIdent } from './schema.js';
 
 export type SqlStatement = { sql: string; params: unknown[] };
 
 /** The SQL a `HanaVectorRag` sends, per table layout. */
 export interface HanaStoreSql {
+  orderedPage(
+    params: RagOrderedReadParams,
+    after: RagOrderedKey | undefined,
+    filter: RagScanFilter,
+    identity?: RagIdentityFilter,
+  ): SqlStatement;
   listPage(
     after: string | undefined,
     limit: number,
@@ -58,6 +69,8 @@ export function perCollectionStoreSql(
 ): HanaStoreSql {
   const table = quoteIdent(collection);
   return {
+    orderedPage: (params, after, filter, identity) =>
+      orderedSql(table, [], params, after, filter, identity),
     listPage: (after, limit, includeText) =>
       listSql(table, [], after, limit, includeText),
     layout: 'per-collection',
@@ -112,6 +125,8 @@ export function sharedStoreSql(
 ): HanaStoreSql {
   const table = quoteIdent(documentsTable);
   return {
+    orderedPage: (params, after, filter, identity) =>
+      orderedSql(table, [collection], params, after, filter, identity),
     listPage: (after, limit, includeText) =>
       listSql(table, [collection], after, limit, includeText),
     layout: 'shared',
@@ -251,6 +266,59 @@ function rankedSearch(
     LEFT JOIN winners AS w ON ${candidates === undefined ? '1 = 1' : `s."records" >= ${limit}`}
     LEFT JOIN ${table} AS d ON d."ID" = w."ID" AND d."FRAGMENT_ORDINAL" = 0${documentScope}
     ORDER BY w."score" DESC, w."ID"`,
+    params,
+  };
+}
+
+function orderedSql(
+  table: string,
+  params: string[],
+  opts: RagOrderedReadParams,
+  after: RagOrderedKey | undefined,
+  filter: RagScanFilter,
+  identity?: RagIdentityFilter,
+): SqlStatement {
+  const conditions = ['"FRAGMENT_ORDINAL" = 0'];
+  if (params.length) conditions.push('"COLLECTION" = ?');
+  for (const [key, value] of Object.entries({
+    ...filter,
+    ownerScope: identity?.ownerScope,
+  })) {
+    if (value === undefined) continue;
+    conditions.push(
+      `JSON_QUERY("METADATA", '$.${key}' WITH ARRAY WRAPPER) LIKE_REGEXPR '^\\[\\s*"' AND JSON_VALUE("METADATA", '$.${key}' RETURNING NVARCHAR(5000)) = ?`,
+    );
+    params.push(value);
+  }
+  if (identity) {
+    for (const key of ['sessionId', 'userId', 'roleId'] as const) {
+      const required =
+        (key === 'sessionId' && identity.ownerScope === 'session') ||
+        (key === 'userId' && identity.ownerScope === 'user');
+      conditions.push(
+        required
+          ? `JSON_VALUE("METADATA", '$.${key}' RETURNING NVARCHAR(5000)) LIKE_REGEXPR '\\S'`
+          : `JSON_QUERY("METADATA", '$.${key}' WITH ARRAY WRAPPER) IS NULL`,
+      );
+    }
+  }
+  const date = `CASE WHEN JSON_QUERY("METADATA", '$.createdAt' WITH ARRAY WRAPPER) LIKE_REGEXPR '^\\[\\s*"' THEN JSON_VALUE("METADATA", '$.createdAt' RETURNING NVARCHAR(5000)) END`;
+  const id = 'TO_BINARY("ID")';
+  const direction = opts.direction === 'asc' ? 'ASC' : 'DESC';
+  const op = direction === 'ASC' ? '>' : '<';
+  if (after) {
+    if (after.date === null) {
+      conditions.push(`(${date} IS NULL AND ${id} ${op} TO_BINARY(?))`);
+      params.push(after.id);
+    } else {
+      conditions.push(
+        `(${date} IS NULL OR ${date} ${op} ? OR (${date} = ? AND ${id} ${op} TO_BINARY(?)))`,
+      );
+      params.push(after.date, after.date, after.id);
+    }
+  }
+  return {
+    sql: `SELECT "ID" AS "id", "TEXT" AS "text", "METADATA" AS "metadata" FROM ${table} WHERE ${conditions.join(' AND ')} ORDER BY ${date} ${direction} NULLS LAST, ${id} ${direction} LIMIT ${opts.limit}`,
     params,
   };
 }

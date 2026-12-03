@@ -9,6 +9,7 @@ import {
   registerRawRecordInsert,
   seedLegacyRagRecord,
 } from '@mcp-abap-adt/llm-agent/testing/rag-filter-conformance';
+import { orderedReadConformance } from '@mcp-abap-adt/llm-agent/testing/rag-ordered-read-conformance';
 import {
   CONFORMANCE_EMBEDDING_DIM,
   conformanceEmbedder,
@@ -346,4 +347,147 @@ describe('QdrantRag — scan/delete requests', () => {
     assert.equal(r.error.code, 'ABORTED');
     assert.match(r.error.message, /deleting 1000 record\(s\)/);
   });
+});
+
+it('QdrantRag ordered read', async () => {
+  await orderedReadConformance(await open());
+});
+
+it('ordered read uses the datetime index and only a page plus its boundary in a 1001-record history', async () => {
+  const store = await open();
+  for (let i = 0; i < 1001; i++) {
+    const id = `turn-${i}`;
+    await seedLegacyRagRecord(store, id, id, {
+      ownerScope: 'session',
+      sessionId: 'long',
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+    });
+  }
+  const before = stub.requests.length;
+  const page = await store.readOrdered(
+    { field: 'createdAt', direction: 'desc', limit: 5 },
+    { ragFilter: { sessionId: 'long' } },
+  );
+  assert.ok(page.ok, page.ok ? undefined : page.error.message);
+  assert.deepEqual(
+    page.value.records.map((record) => record.id),
+    ['turn-1000', 'turn-999', 'turn-998', 'turn-997', 'turn-996'],
+  );
+  const requests = stub.requests.slice(before);
+  const index = requests.find((request) => request.path.endsWith('/index'));
+  assert.deepEqual(index?.body, {
+    field_name: 'createdAt',
+    field_schema: 'datetime',
+  });
+  const scrolls = requests.filter((request) =>
+    request.path.endsWith('/points/scroll'),
+  );
+  assert.equal(scrolls.length, 2);
+  assert.match(
+    JSON.stringify(scrolls[0].body),
+    /"order_by":\{"key":"createdAt","direction":"desc"\}/,
+  );
+  assert.deepEqual(scrolls[1].body, {
+    filter: {
+      must: [
+        { key: 'sessionId', match: { value: 'long' } },
+        { key: 'ownerScope', match: { value: 'session' } },
+        {
+          key: 'createdAt',
+          range: {
+            gte: '2026-01-01T00:16:36.000Z',
+            lte: '2026-01-01T00:16:36.000Z',
+          },
+        },
+      ],
+    },
+    limit: 1,
+    with_payload: true,
+    with_vector: false,
+  });
+  assert.ok(page.value.nextCursor);
+});
+
+it('provider creates the datetime payload index on a new collection', async () => {
+  const provider = new QdrantRagProvider({
+    name: 'qdrant',
+    url: stub.baseUrl,
+    embedder,
+  });
+  const name = `ordered_provider_${n++}`;
+  const result = await provider.createCollection(name, {
+    scope: 'session',
+    sessionId: 's',
+  });
+  assert.ok(result.ok, result.ok ? undefined : result.error.message);
+  assert.equal(
+    stub.collections.get(name)?.payloadSchema?.createdAt?.data_type,
+    'datetime',
+  );
+});
+
+it('ordered read rejects legacy array identities before filling the page', async () => {
+  const store = await open();
+  const createdAt = '2026-01-01T00:00:00.000Z';
+  await seedLegacyRagRecord(store, 'wrong', 'hidden', {
+    ownerScope: 'session',
+    sessionId: ['s1'],
+    createdAt: '2026-01-02T00:00:00.000Z',
+  });
+  await seedLegacyRagRecord(store, 'right', 'visible', {
+    ownerScope: 'session',
+    sessionId: 's1',
+    createdAt,
+  });
+  const page = await store.readOrdered(
+    { field: 'createdAt', direction: 'desc', limit: 1 },
+    { ragFilter: { sessionId: 's1' } },
+  );
+  assert.ok(page.ok);
+  assert.deepEqual(
+    page.value.records.map((record) => record.id),
+    ['right'],
+  );
+});
+
+it('direct collection creation installs the datetime payload index', async () => {
+  const name = `ordered_direct_${n++}`;
+  const store = new QdrantRag({
+    url: stub.baseUrl,
+    collectionName: name,
+    embedder,
+  });
+  assert.ok(
+    (
+      await store
+        .writer()
+        .upsertRaw('a', 'a', { createdAt: '2026-01-01T00:00:00.000Z' })
+    ).ok,
+  );
+  assert.equal(
+    stub.collections.get(name)?.payloadSchema?.createdAt?.data_type,
+    'datetime',
+  );
+});
+
+it('the REST stub rejects datetime_range even when no points exist', async () => {
+  const name = `range_contract_${n++}`;
+  await createCollection(stub.baseUrl, name);
+  const range = { gt: '2026-01-01T00:00:00.000Z' };
+  const scroll = (filter: object) =>
+    fetch(`${stub.baseUrl}/collections/${name}/points/scroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filter, limit: 1 }),
+    });
+  const valid = await scroll({ must: [{ key: 'createdAt', range }] });
+  assert.equal(valid.status, 200);
+  for (const filter of [
+    { must: [{ key: 'createdAt', datetime_range: range }] },
+    { must_not: [{ must: [{ key: 'createdAt', datetime_range: range }] }] },
+    { must: [{ key: 'createdAt', range: { gt: range.gt, lt: 1 } }] },
+  ]) {
+    const invalid = await scroll(filter);
+    assert.equal(invalid.status, 400);
+  }
 });

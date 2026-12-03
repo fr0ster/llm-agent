@@ -49,6 +49,7 @@ import {
   createTableSql,
   dropTableSql,
   fragmentOrdinalMigrationSql,
+  orderedIndexSql,
   qualifiedTable,
   quoteIdent,
 } from './schema.js';
@@ -386,6 +387,7 @@ export class PgVectorRagProvider
       await client.query(
         createTableSql(name, this.dimension(), { ifNotExists: false }),
       );
+      for (const ddl of orderedIndexSql(name)) await client.query(ddl);
       return { ok: true, value: undefined };
     } catch (err) {
       if (!(await this.tableExists(client, name))) throw err;

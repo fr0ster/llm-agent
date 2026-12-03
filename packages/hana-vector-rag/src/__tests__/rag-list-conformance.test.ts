@@ -178,4 +178,38 @@ for (const layout of ['per-collection', 'shared'] as const) {
     assert.ok(!decoded.includes('another-secret'));
     assert.ok(!decoded.includes('another-user'));
   });
+
+  it(`binds ordered cursors to resolved schema and database (${layout})`, async () => {
+    const { rag } = handle();
+    const params = { field: 'createdAt', direction: 'asc', limit: 1 } as const;
+    for (const id of ['a', 'b'])
+      assert.ok(
+        (
+          await rag.writer().upsertRaw(id, id, {
+            createdAt: '2026-01-01T00:00:00.000Z',
+          })
+        ).ok,
+      );
+
+    const first = await rag.readOrdered(params);
+    assert.ok(first.ok);
+    assert.ok(first.value.nextCursor);
+    const next = { ...params, cursor: first.value.nextCursor };
+    const same = await rag.readOrdered(next);
+    assert.ok(same.ok);
+    assert.deepEqual(
+      same.value.records.map((record) => record.id),
+      ['b'],
+    );
+    assert.ok((await handle().rag.readOrdered(next)).ok);
+
+    for (const target of [
+      handle('tenant_b'),
+      handle('tenant_a', 'catalog_b'),
+    ]) {
+      const result = await target.rag.readOrdered(next);
+      assert.ok(!result.ok);
+      assert.equal(result.error.code, 'INVALID_ARGUMENT');
+    }
+  });
 }

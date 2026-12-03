@@ -235,6 +235,7 @@ export type {
   RagRegistryCreateCollectionParams,
 } from './rag.js';
 export { isBatchEmbedder, isBatchSizeLimited } from './rag.js';
+export * from './rag-ordered-read.js';
 export type {
   IRagCatalogUpdater,
   IRagFilteredDeleter,

@@ -61,7 +61,7 @@ function decodeCursor(cursor: string): Offset {
   throw new RagError('scan cursor is not valid', INVALID_ARGUMENT);
 }
 
-async function scroll(
+export async function scroll(
   call: QdrantCall,
   collection: string,
   body: Record<string, unknown>,
@@ -125,7 +125,7 @@ function strictMatch(
   return matchesScanFilter(splitPayload(point.payload ?? {}).metadata, filter);
 }
 
-function toRecord(point: ScrollPoint): RagScanRecord {
+export function toRecord(point: ScrollPoint): RagScanRecord {
   const { text, metadata } = splitPayload(point.payload ?? {});
   const stored = metadata.id;
   return {

@@ -20,16 +20,21 @@ import {
   FallbackQueryEmbedding,
   INVALID_ARGUMENT,
   type IRagFilteredDeleter,
+  type IRagOrderedReader,
   type IRagScanner,
   listCursorScope,
   listMetadata,
   matchesRagIdentity,
   matchesScanFilter,
+  orderedKey,
   prepareList,
+  prepareOrderedRead,
   QueryEmbedding,
   RagError,
   type RagListPage,
   type RagListParams,
+  type RagOrderedReadPage,
+  type RagOrderedReadParams,
   type RagScanFilter,
   type RagScanPage,
   ragIdentityFilter,
@@ -126,7 +131,9 @@ export async function createHanaClient(
   });
 }
 
-export class HanaVectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
+export class HanaVectorRag
+  implements IRag, IRagScanner, IRagFilteredDeleter, IRagOrderedReader
+{
   private readonly cache: StoreCache;
   private readonly listStore: string;
   private listIdentity?: Promise<string>;
@@ -467,6 +474,61 @@ export class HanaVectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
           error instanceof RagError
             ? error
             : this.failure(error, 'QUERY_ERROR'),
+      };
+    }
+  }
+
+  async readOrdered(
+    params: RagOrderedReadParams,
+    options?: CallOptions,
+  ): Promise<Result<RagOrderedReadPage, RagError>> {
+    try {
+      if (options?.signal?.aborted) throw new RagError('Aborted', 'ABORTED');
+      const store = await this.resolvedListStore();
+      const prepared = prepareOrderedRead(store, params, options);
+      if (prepared.conflict) return { ok: true, value: { records: [] } };
+      const client = await this.client();
+      if (options?.signal?.aborted) throw new RagError('Aborted', 'ABORTED');
+      const records: RagOrderedReadPage['records'] = [];
+      let after = prepared.after;
+      while (records.length < params.limit) {
+        const limit = params.limit - records.length;
+        const stmt = this.sql.orderedPage(
+          { ...params, limit },
+          after,
+          prepared.filter,
+          prepared.identity,
+        );
+        const rows = await client.query(stmt.sql, stmt.params);
+        if (options?.signal?.aborted) throw new RagError('Aborted', 'ABORTED');
+        for (const row of rows) {
+          const record = {
+            id: String(row.id),
+            text: decodeLob(row.text),
+            metadata: withId(row),
+          };
+          after = orderedKey(record);
+          if (prepared.matches(record.metadata)) records.push(record);
+        }
+        if (rows.length < limit) break;
+      }
+      const last = records[records.length - 1];
+      return {
+        ok: true,
+        value: {
+          records,
+          ...(last && records.length === params.limit
+            ? { nextCursor: prepared.cursor(orderedKey(last)) }
+            : {}),
+        },
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error:
+          error instanceof RagError
+            ? error
+            : this.scanFailure(error, 'QUERY_ERROR'),
       };
     }
   }

@@ -15,17 +15,21 @@ import {
   encodeListCursor,
   FallbackQueryEmbedding,
   type IRagFilteredDeleter,
+  type IRagOrderedReader,
   type IRagScanner,
   listCursorScope,
   listMetadata,
   matchesRagIdentity,
   prepareList,
+  prepareOrderedRead,
   QueryEmbedding,
   type RagDocumentVectors,
   RagError,
   type RagListPage,
   type RagListParams,
   type RagMetadata,
+  type RagOrderedReadPage,
+  type RagOrderedReadParams,
   type RagResult,
   type RagScanFilter,
   type RagScanPage,
@@ -43,6 +47,7 @@ import {
   qdrantFetch,
   singleVectorWriteError,
 } from './multivector.js';
+import { orderedPage } from './ordered-read.js';
 import { splitPayload } from './payload-record.js';
 import type { QdrantCondition, QdrantFilter } from './query-filter.js';
 import { deleteWhere, scanPage } from './scan-delete.js';
@@ -69,7 +74,7 @@ export interface QdrantRagConfig extends RecordEmbeddingConfig {
    *  TextOnlyEmbedding is always embedded by the store, regardless of this option. */
   fallbackOnQueryEmbeddingError?: boolean;
   /**
-   * Asked for fresh on every request — never cached — so a rotating key
+   * Asked for fresh on every request â€” never cached â€” so a rotating key
    * rotates and a resolved-once secret is never frozen for this object's
    * lifetime. Optional: an unauthenticated Qdrant deployment works today
    * without one.
@@ -77,15 +82,18 @@ export interface QdrantRagConfig extends RecordEmbeddingConfig {
   credential?: IApiKeyCredential;
   /**
    * Create the collection on the first write when it is missing, sized from
-   * that write's vector. Default `true` — a store configured directly relies on
+   * that write's vector. Default `true` â€” a store configured directly relies on
    * it. `QdrantRagProvider` passes `false`: its collections are created by
    * `createCollection` only, so a handle whose collection is gone fails instead
-   * of recreating it without a catalog record (§6.3).
+   * of recreating it without a catalog record (Â§6.3).
    */
   autoCreateCollection?: boolean;
 }
 
-export class QdrantRag implements IRag, IRagScanner, IRagFilteredDeleter {
+export class QdrantRag
+  implements IRag, IRagScanner, IRagFilteredDeleter, IRagOrderedReader
+{
+  private orderedIndex?: Promise<void>;
   private readonly url: string;
   private readonly collectionName: string;
   private readonly embedder: IRetrievalEmbedder;
@@ -176,6 +184,7 @@ export class QdrantRag implements IRag, IRagScanner, IRagFilteredDeleter {
             'Payload index failed: ownerScope',
             'UPSERT_ERROR',
           );
+        await this.ensureOrderedIndex(signal);
         return { name: undefined, size: vectorSize, multivector: true };
       }
       response = await this._fetch(path, { method: 'GET' }, signal);
@@ -524,6 +533,70 @@ export class QdrantRag implements IRag, IRagScanner, IRagFilteredDeleter {
           : error instanceof RagError
             ? error
             : new RagError(String(error), 'QUERY_ERROR'),
+      };
+    }
+  }
+
+  private async ensureOrderedIndex(signal?: AbortSignal): Promise<void> {
+    this.orderedIndex ??= (async () => {
+      const path = `/collections/${this.collectionName}`;
+      const info = await this._fetch(path, { method: 'GET' }, signal);
+      if (!info.ok)
+        throw new RagError(
+          'Cannot inspect ordered payload index',
+          'QUERY_ERROR',
+        );
+      const json = (await info.json()) as {
+        result?: { payload_schema?: { createdAt?: { data_type?: string } } };
+      };
+      if (json.result?.payload_schema?.createdAt?.data_type === 'datetime')
+        return;
+      const response = await this._fetch(
+        `/collections/${this.collectionName}/index?wait=true`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            field_name: 'createdAt',
+            field_schema: 'datetime',
+          }),
+        },
+        signal,
+      );
+      if (!response.ok)
+        throw new RagError('Payload index failed: createdAt', 'QUERY_ERROR');
+    })().catch((error) => {
+      this.orderedIndex = undefined;
+      throw error;
+    });
+    await this.orderedIndex;
+  }
+
+  async readOrdered(
+    params: RagOrderedReadParams,
+    options?: CallOptions,
+  ): Promise<Result<RagOrderedReadPage, RagError>> {
+    try {
+      const prepared = prepareOrderedRead(
+        `qdrant:${this.url}:${this.collectionName}`,
+        params,
+        options,
+      );
+      if (prepared.conflict) return { ok: true, value: { records: [] } };
+      await this.ensureOrderedIndex(options?.signal);
+      return {
+        ok: true,
+        value: await orderedPage(
+          this._fetch.bind(this),
+          this.collectionName,
+          params,
+          prepared,
+          options,
+        ),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: this._scanFailure(error, 'QUERY_ERROR', options),
       };
     }
   }

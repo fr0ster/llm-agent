@@ -148,18 +148,20 @@ export class QdrantRagProvider
   }
 
   private async ensureRecordIndexes(name: string, code: string): Promise<void> {
-    const response = await this.request(
-      `/collections/${name}/index?wait=true`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({
-          field_name: 'ownerScope',
-          field_schema: 'keyword',
-        }),
-      },
-    );
-    if (!response.ok)
-      throw new RagError('Payload index failed: ownerScope', code);
+    for (const [field_name, field_schema] of [
+      ['ownerScope', 'keyword'],
+      ['createdAt', 'datetime'],
+    ]) {
+      const response = await this.request(
+        `/collections/${name}/index?wait=true`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ field_name, field_schema }),
+        },
+      );
+      if (!response.ok)
+        throw new RagError(`Payload index failed: ${field_name}`, code);
+    }
   }
 
   private async createOwnedCollection(

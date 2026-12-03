@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createCatalogTableSql } from '../catalog.js';
+import { orderedIndexSql } from '../schema.js';
 import { SHIPPED_DIMENSION, sharedLayoutSql } from '../shared-ddl.js';
 
 const DDL_DIR = join(
@@ -62,4 +63,26 @@ describe('shared-ddl (Postgres)', () => {
       `${sharedLayoutSql({ dimension: SHIPPED_DIMENSION })}\n`,
     );
   });
+});
+
+it('ordered indexes are included in new deployments and have an idempotent migration', () => {
+  const indexes = orderedIndexSql('rag_documents', 'shared');
+  assert.equal(indexes.length, 2);
+  for (const [i, direction] of ['ASC', 'DESC'].entries()) {
+    assert.match(indexes[i], /CREATE INDEX IF NOT EXISTS/);
+    assert.match(indexes[i], /"collection", .*createdAt/);
+    assert.ok(indexes[i].includes(`${direction} NULLS LAST`));
+    assert.match(indexes[i], /WHERE "fragment_ordinal" = 0$/);
+  }
+  assert.equal(
+    readFileSync(
+      join(DDL_DIR, 'migrations', '002-ordered-created-at.sql'),
+      'utf8',
+    ),
+    `${indexes.map((sql) => `${sql};`).join('\n')}\n`,
+  );
+  assert.match(
+    orderedIndexSql('docs', 'shared', 'tenant')[0],
+    /ON "tenant"\."docs"/,
+  );
 });

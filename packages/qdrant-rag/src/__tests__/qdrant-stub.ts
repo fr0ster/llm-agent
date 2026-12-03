@@ -70,6 +70,10 @@ export async function startQdrantStub(
     reply: (status: number, body: StubJson) => void,
   ): void => {
     const body = (r.body ?? {}) as Record<string, StubJson>;
+    if (!validRangeConditions(body.filter)) {
+      reply(400, { status: { error: 'Invalid REST range condition' } });
+      return;
+    }
     const index = r.path.match(/^\/collections\/([^/]+)\/index$/);
     if (index && r.method === 'PUT') {
       const collection = collections.get(index[1]);
@@ -278,13 +282,34 @@ export async function startQdrantStub(
         // Qdrant scrolls in point-id order; the offset is the first id to
         // return (inclusive), the filter is applied inside the scroll.
         const filter = body.filter as QdrantFilter | undefined;
-        const ids = [...scopedPoints.keys()]
+        let ids = [...scopedPoints.keys()]
           .sort()
           .filter(
             (id) =>
               filter === undefined ||
               matchesFilter(scopedPoints.get(id)?.payload ?? {}, filter, id),
           );
+        const ordered = body.order_by;
+        if (
+          ordered !== null &&
+          typeof ordered === 'object' &&
+          !Array.isArray(ordered)
+        ) {
+          const key = String(ordered.key);
+          if (c.payloadSchema?.[key]?.data_type !== 'datetime') {
+            reply(400, { status: { error: 'No datetime index' } });
+            return;
+          }
+          const date = (id: string) =>
+            String(scopedPoints.get(id)?.payload[key]);
+          ids = ids
+            .filter((id) => Number.isFinite(Date.parse(date(id))))
+            .sort(
+              (a, b) =>
+                (ordered.direction === 'desc' ? -1 : 1) *
+                (Date.parse(date(a)) - Date.parse(date(b))),
+            );
+        }
         const first =
           body.offset === undefined
             ? 0
@@ -301,7 +326,9 @@ export async function startQdrantStub(
                 : {}),
               shard_key: body.shard_key,
             })),
-            next_page_offset: ids[start + limit] ?? null,
+            next_page_offset: body.order_by
+              ? null
+              : (ids[start + limit] ?? null),
           },
         });
         return;
@@ -447,7 +474,7 @@ export async function startQdrantStub(
 // Filter evaluation, per Qdrant's documented semantics: `must` — every
 // condition holds; `should` — at least one holds (when non-empty); `must_not`
 // — none holds. A field condition on a missing key does not hold (so under
-// `must_not` it does); `range` holds only for a numeric value; `is_empty`
+// `must_not` it does); `range` compares numeric or datetime values; `is_empty`
 // holds when the key is missing, null or an empty array.
 // ---------------------------------------------------------------------------
 
@@ -455,11 +482,15 @@ type QdrantCondition =
   | { has_id: string[] }
   | { key: string; match: { value: string | number | boolean } }
   | { is_empty: { key: string } }
+  | {
+      key: string;
+      range: RangeBounds<string>;
+    }
   | { is_null: { key: string } }
   | { key: string; values_count: { gte: number } }
   | {
       key: string;
-      range: { gt?: number; gte?: number; lt?: number; lte?: number };
+      range: RangeBounds<number>;
     }
   | QdrantFilter;
 
@@ -468,6 +499,45 @@ export type QdrantFilter = {
   should?: QdrantCondition[];
   must_not?: QdrantCondition[];
 };
+
+type RangeBounds<T> = {
+  gt?: T | null;
+  gte?: T | null;
+  lt?: T | null;
+  lte?: T | null;
+};
+
+/** Validate the REST wire shape before evaluating points, even on an empty
+ * collection or inside a nested/negated filter. */
+function validRangeConditions(value: StubJson): boolean {
+  if (Array.isArray(value)) return value.every(validRangeConditions);
+  if (!value || typeof value !== 'object') return true;
+  if ('datetime_range' in value) return false;
+  if ('range' in value) {
+    const range = value.range;
+    if (
+      typeof value.key !== 'string' ||
+      !range ||
+      typeof range !== 'object' ||
+      Array.isArray(range)
+    )
+      return false;
+    const bounds = Object.values(range).filter((bound) => bound != null);
+    return (
+      Object.keys(range).every((key) =>
+        ['gt', 'gte', 'lt', 'lte'].includes(key),
+      ) &&
+      (bounds.every((bound) => typeof bound === 'number') ||
+        bounds.every(
+          (bound) =>
+            typeof bound === 'string' && Number.isFinite(Date.parse(bound)),
+        ))
+    );
+  }
+  return ['must', 'should', 'must_not'].every((key) =>
+    validRangeConditions(value[key]),
+  );
+}
 
 function holds(
   payload: Record<string, StubJson>,
@@ -498,14 +568,25 @@ function holds(
       : cond.key in payload && v === cond.match.value;
   }
   if ('range' in cond) {
-    const v = payload[cond.key];
-    if (typeof v !== 'number') return false;
+    const value = payload[cond.key];
+    const datetime = Object.values(cond.range).some(
+      (bound) => typeof bound === 'string',
+    );
+    const v = datetime && typeof value === 'string' ? Date.parse(value) : value;
+    if (
+      (datetime && typeof value !== 'string') ||
+      typeof v !== 'number' ||
+      !Number.isFinite(v)
+    )
+      return false;
     const { gt, gte, lt, lte } = cond.range;
+    const number = (bound: string | number) =>
+      typeof bound === 'string' ? Date.parse(bound) : bound;
     return (
-      (gt === undefined || v > gt) &&
-      (gte === undefined || v >= gte) &&
-      (lt === undefined || v < lt) &&
-      (lte === undefined || v <= lte)
+      (gt == null || v > number(gt)) &&
+      (gte == null || v >= number(gte)) &&
+      (lt == null || v < number(lt)) &&
+      (lte == null || v <= number(lte))
     );
   }
   return matchesFilter(payload, cond, id);

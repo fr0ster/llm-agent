@@ -379,6 +379,60 @@ export function storingPg(
         }));
         return { rows: out, rowCount: out.length };
       }
+      const ordered = sql.match(
+        /^SELECT "id", "text", "metadata" FROM (.*?) WHERE (.*?) ORDER BY \(CASE WHEN jsonb_typeof\("metadata"->'createdAt'\) = 'string' THEN "metadata"->>'createdAt' END\) (ASC|DESC) NULLS LAST, "id" (ASC|DESC) LIMIT (\d+)$/,
+      );
+      if (ordered) {
+        const [, table, where, direction, idDirection, limit] = ordered;
+        if (direction !== idDirection)
+          throw new Error('Unexpected ordered tie direction');
+        const clauses = where.split(
+          ' AND (CASE WHEN jsonb_typeof("metadata"->\'createdAt\')',
+        );
+        const strict = clauses[0];
+        const phase = clauses[1]?.includes('IS NOT NULL') ? 'dated' : 'missing';
+        const cursor = clauses[1]?.includes(' AND ');
+        const date = (row: Row) =>
+          typeof row.metadata.createdAt === 'string'
+            ? row.metadata.createdAt
+            : null;
+        const sign = direction === 'ASC' ? 1 : -1;
+        const compare = (
+          a: { date: string | null; id: string },
+          b: { date: string | null; id: string },
+        ) => {
+          if (a.date === null && b.date !== null) return 1;
+          if (a.date !== null && b.date === null) return -1;
+          return (
+            sign *
+            (byteCompare(a.date ?? '', b.date ?? '') || byteCompare(a.id, b.id))
+          );
+        };
+        const cursorDate =
+          phase === 'dated' && cursor
+            ? String(params[params.length - 2])
+            : null;
+        const out = matching(table, strict)
+          .filter((row) => (date(row) === null) === (phase === 'missing'))
+          .filter(
+            (row) =>
+              !cursor ||
+              compare(
+                { date: date(row), id: row.id },
+                { date: cursorDate, id: String(params[params.length - 1]) },
+              ) > 0,
+          )
+          .sort((a, b) =>
+            compare({ date: date(a), id: a.id }, { date: date(b), id: b.id }),
+          )
+          .slice(0, Number(limit))
+          .map((row) => ({
+            id: row.id,
+            text: row.text,
+            metadata: row.metadata,
+          }));
+        return { rows: out, rowCount: out.length };
+      }
       const scan = sql.match(SCAN);
       if (scan) {
         const out = matching(scan[1], scan[2])

@@ -794,6 +794,89 @@ export function storingHana(opts: {
       for (const row of table.rows) row.ROLE_ID = null;
       return { rows: [], rowCount: 0 };
     }
+    const ordered = sql.match(
+      /^SELECT "ID" AS "id", "TEXT" AS "text", "METADATA" AS "metadata" FROM "([^"]+)" WHERE (.*?) ORDER BY CASE WHEN JSON_QUERY\("METADATA", '\$\.createdAt'.*? END (ASC|DESC) NULLS LAST, TO_BINARY\("ID"\) (ASC|DESC) LIMIT (\d+)$/,
+    );
+    if (ordered) {
+      const [, name, conditions, direction, idDirection, limit] = ordered;
+      if (direction !== idDirection)
+        throw new Error('Unexpected ordered tie direction');
+      const shared = conditions.includes('"COLLECTION" = ?');
+      let index = shared ? 1 : 0;
+      const filters = [
+        ...conditions.matchAll(
+          /JSON_VALUE\("METADATA", '\$\.(\w+)' RETURNING NVARCHAR\(5000\)\) = \?/g,
+        ),
+      ]
+        .filter(([, key]) => key !== 'createdAt')
+        .map(([, key]) => ({ key, value: params[index++] }));
+      const forbidden = [
+        ...conditions.matchAll(
+          /JSON_QUERY\("METADATA", '\$\.(\w+)' WITH ARRAY WRAPPER\) IS NULL/g,
+        ),
+      ].map(([, key]) => key);
+      const required = [
+        ...conditions.matchAll(
+          /JSON_VALUE\("METADATA", '\$\.(\w+)' RETURNING NVARCHAR\(5000\)\) LIKE_REGEXPR/g,
+        ),
+      ].map(([, key]) => key);
+      const sign = direction === 'ASC' ? 1 : -1;
+      const cmp = (a: string, b: string) =>
+        Buffer.compare(Buffer.from(a), Buffer.from(b));
+      const compare = (
+        a: { date: string | null; id: string },
+        b: { date: string | null; id: string },
+      ) => {
+        if (a.date === null && b.date !== null) return 1;
+        if (a.date !== null && b.date === null) return -1;
+        return sign * (cmp(a.date ?? '', b.date ?? '') || cmp(a.id, b.id));
+      };
+      const cursor =
+        index < params.length
+          ? {
+              date: params.length - index === 3 ? String(params[index]) : null,
+              id: String(params[params.length - 1]),
+            }
+          : undefined;
+      const rows = resolve({ name })
+        .rows.flatMap((row) => {
+          if (
+            row.FRAGMENT_ORDINAL !== 0 ||
+            (shared && row.COLLECTION !== params[0])
+          )
+            return [];
+          const metadata: Record<string, Value> = JSON.parse(
+            String(row.METADATA ?? '{}'),
+          );
+          if (
+            filters.some(({ key, value }) => metadata[key] !== value) ||
+            forbidden.some((key) => Object.hasOwn(metadata, key)) ||
+            required.some(
+              (key) =>
+                typeof metadata[key] !== 'string' ||
+                !String(metadata[key]).trim(),
+            )
+          )
+            return [];
+          const key = {
+            date:
+              typeof metadata.createdAt === 'string'
+                ? metadata.createdAt
+                : null,
+            id: String(row.ID),
+          };
+          if (cursor && compare(key, cursor) <= 0) return [];
+          return [{ key, row }];
+        })
+        .sort((a, b) => compare(a.key, b.key))
+        .slice(0, Number(limit))
+        .map(({ row }) => ({
+          id: row.ID,
+          text: row.TEXT,
+          metadata: row.METADATA,
+        }));
+      return { rows, rowCount: rows.length };
+    }
     const ranked =
       /^WITH candidate_rows AS \(\s+SELECT "ID", COSINE_SIMILARITY\("VECTOR", TO_REAL_VECTOR\('(\[[^']+\])'\)\) AS "score"\s+FROM "([^"]+)" WHERE ([^\n]+)[\s\S]+LIMIT (\d+)\s+\)/.exec(
         sql,

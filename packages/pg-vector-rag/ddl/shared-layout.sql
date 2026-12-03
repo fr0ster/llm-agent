@@ -19,3 +19,5 @@ CREATE TABLE "rag_documents" (
   "fragment_ordinal" INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY ("collection", "id", "fragment_ordinal")
 );
+CREATE INDEX IF NOT EXISTS "rag_created_at_1d5aeff9448c4c94_asc" ON "rag_documents" ("collection", (CASE WHEN jsonb_typeof("metadata"->'createdAt') = 'string' THEN "metadata"->>'createdAt' END) COLLATE "C" ASC NULLS LAST, "id" COLLATE "C" ASC) WHERE "fragment_ordinal" = 0;
+CREATE INDEX IF NOT EXISTS "rag_created_at_1d5aeff9448c4c94_desc" ON "rag_documents" ("collection", (CASE WHEN jsonb_typeof("metadata"->'createdAt') = 'string' THEN "metadata"->>'createdAt' END) COLLATE "C" DESC NULLS LAST, "id" COLLATE "C" DESC) WHERE "fragment_ordinal" = 0;
