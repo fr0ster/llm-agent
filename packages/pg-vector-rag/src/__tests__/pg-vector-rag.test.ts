@@ -56,6 +56,11 @@ describe('PgVectorRag', () => {
     ).length;
     assert.equal(extCount, 1);
     assert.equal(tblCount, 1);
+    const indexes = client.calls.filter((call) =>
+      call.sql.startsWith('CREATE INDEX IF NOT EXISTS'),
+    );
+    assert.equal(indexes.length, 2);
+    assert.ok(indexes.every((call) => call.sql.includes('createdAt')));
   });
 
   it('query uses pgvector <=> distance and maps rows', async () => {

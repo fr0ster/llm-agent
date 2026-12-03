@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { RagError } from '@mcp-abap-adt/llm-agent';
 
 const COLLECTION_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
@@ -81,4 +82,22 @@ BEGIN
   END IF;
 END
 $migration$`;
+}
+
+/** The indexed expression must exactly match ordered reads. */
+export const ORDERED_DATE = `(CASE WHEN jsonb_typeof("metadata"->'createdAt') = 'string' THEN "metadata"->>'createdAt' END) COLLATE "C"`;
+
+export function orderedIndexSql(
+  name: string,
+  layout: 'per-collection' | 'shared' = 'per-collection',
+  schema?: string,
+): string[] {
+  const table = qualifiedTable(name, schema);
+  // Hash long table names rather than letting PostgreSQL silently truncate index names.
+  const suffix = createHash('sha256').update(name).digest('hex').slice(0, 16);
+  const prefix = layout === 'shared' ? '"collection", ' : '';
+  return ['ASC', 'DESC'].map(
+    (direction) =>
+      `CREATE INDEX IF NOT EXISTS "rag_created_at_${suffix}_${direction.toLowerCase()}" ON ${table} (${prefix}${ORDERED_DATE} ${direction} NULLS LAST, "id" COLLATE "C" ${direction}) WHERE "fragment_ordinal" = 0`,
+  );
 }

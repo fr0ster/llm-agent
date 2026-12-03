@@ -26,6 +26,11 @@
       "import": "./dist/testing/scan-delete-conformance.js",
       "default": "./dist/testing/scan-delete-conformance.js"
     },
+    "./testing/rag-ordered-read-conformance": {
+      "types": "./dist/testing/rag-ordered-read-conformance.d.ts",
+      "import": "./dist/testing/rag-ordered-read-conformance.js",
+      "default": "./dist/testing/rag-ordered-read-conformance.js"
+    },
     "./testing/rag-list-conformance": {
       "types": "./dist/testing/rag-list-conformance.d.ts",
       "import": "./dist/testing/rag-list-conformance.js",

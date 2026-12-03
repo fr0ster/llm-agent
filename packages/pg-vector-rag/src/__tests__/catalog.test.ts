@@ -60,6 +60,18 @@ describe('pg catalog: createCollection', () => {
       createdAt >= 0 && at(fake, recordInsert) > createdAt,
       'store first, record last',
     );
+    const indexes = fake.statements.filter((sql) =>
+      sql.startsWith('CREATE INDEX IF NOT EXISTS'),
+    );
+    assert.equal(indexes.length, 2);
+    assert.ok(
+      indexes.every(
+        (sql) =>
+          sql.includes('createdAt') &&
+          fake.statements.indexOf(sql) < at(fake, recordInsert),
+      ),
+    );
+
     assert.equal(
       at(fake, new RegExp(`CREATE TABLE IF NOT EXISTS "${STORE}"`)),
       -1,

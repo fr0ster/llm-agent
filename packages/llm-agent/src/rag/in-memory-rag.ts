@@ -7,6 +7,11 @@ import type {
   RagListPage,
   RagListParams,
 } from '../interfaces/rag.js';
+import type {
+  IRagOrderedReader,
+  RagOrderedReadPage,
+  RagOrderedReadParams,
+} from '../interfaces/rag-ordered-read.js';
 import {
   assertNonEmptyFilter,
   type IRagFilteredDeleter,
@@ -28,6 +33,7 @@ import {
   tagRagMetadata,
 } from './identity-filter.js';
 import { listKeyedPage } from './list-support.js';
+import { OrderedRecordIndex } from './ordered-record-index.js';
 import type { IDocumentEnricher, IQueryPreprocessor } from './preprocessor.js';
 import { scanKeyedPage } from './scan-support.js';
 import { tokenizeSearchText } from './tokenizer.js';
@@ -96,7 +102,10 @@ interface StoredRecord {
 // InMemoryRag
 // ---------------------------------------------------------------------------
 
-export class InMemoryRag implements IRag, IRagScanner, IRagFilteredDeleter {
+export class InMemoryRag
+  implements IRag, IRagScanner, IRagFilteredDeleter, IRagOrderedReader
+{
+  private readonly ordered = new OrderedRecordIndex();
   private readonly listStore = listStoreId();
   private records: StoredRecord[] = [];
   private nextKey = 0;
@@ -186,6 +195,7 @@ export class InMemoryRag implements IRag, IRagScanner, IRagFilteredDeleter {
         this.records[idx].text = enrichedText;
         this.records[idx].embedding = embedding;
         this.records[idx].metadata = merged;
+        this.ordered.put(this.records[idx]);
         return { ok: true, value: undefined };
       }
     }
@@ -224,6 +234,7 @@ export class InMemoryRag implements IRag, IRagScanner, IRagFilteredDeleter {
         ...dupRecord.metadata,
         ...resolvedMetadata,
       });
+      this.ordered.put(dupRecord);
     } else {
       // Push new record
       this.records.push({
@@ -233,6 +244,7 @@ export class InMemoryRag implements IRag, IRagScanner, IRagFilteredDeleter {
         embedding,
         metadata: resolvedMetadata,
       });
+      this.ordered.put(this.records[this.records.length - 1]);
     }
 
     return { ok: true, value: undefined };
@@ -357,6 +369,18 @@ export class InMemoryRag implements IRag, IRagScanner, IRagFilteredDeleter {
     );
   }
 
+  async readOrdered(
+    params: RagOrderedReadParams,
+    options?: CallOptions,
+  ): Promise<Result<RagOrderedReadPage, RagError>> {
+    return this.ordered.read(
+      this.listStore,
+      (m) => this.inStore(m),
+      params,
+      options,
+    );
+  }
+
   async scan(
     opts?: { filter?: RagScanFilter; pageSize?: number; cursor?: string },
     options?: CallOptions,
@@ -375,10 +399,12 @@ export class InMemoryRag implements IRag, IRagScanner, IRagFilteredDeleter {
     const guard = assertNonEmptyFilter(filter);
     if (!guard.ok) return guard;
     const before = this.records.length;
-    this.records = this.records.filter(
-      (r) =>
-        !(this.inStore(r.metadata) && matchesScanFilter(r.metadata, filter)),
-    );
+    this.records = this.records.filter((r) => {
+      if (!(this.inStore(r.metadata) && matchesScanFilter(r.metadata, filter)))
+        return true;
+      this.ordered.remove(r.metadata.id ?? r.id);
+      return false;
+    });
     return { ok: true, value: { deleted: before - this.records.length } };
   }
 
@@ -388,6 +414,7 @@ export class InMemoryRag implements IRag, IRagScanner, IRagFilteredDeleter {
 
   clear(): void {
     this.records.length = 0;
+    this.ordered.clear();
   }
 
   writer(): IRagBackendWriter {
@@ -401,11 +428,15 @@ export class InMemoryRag implements IRag, IRagScanner, IRagFilteredDeleter {
           (r) => (r.metadata.id ?? r.id) === id,
         );
         if (idx === -1) return { ok: true, value: false };
+        this.ordered.remove(
+          this.records[idx].metadata.id ?? this.records[idx].id,
+        );
         this.records.splice(idx, 1);
         return { ok: true, value: true };
       },
       clearAll: async () => {
         this.records.length = 0;
+        this.ordered.clear();
         return { ok: true, value: undefined };
       },
     };

@@ -239,3 +239,21 @@ filter unchanged between pages; changing the limit or text projection is allowed
 Pages may be short or empty with a cursor; only its absence means completion.
 Ordering is stable within an unchanged backend store, without snapshot isolation
 across pages. Pass `CallOptions.signal` to cancel with an `ABORTED` result.
+
+## Ordered record reads
+
+`QdrantRag.readOrdered` implements the core `IRagOrderedReader` contract
+using Qdrant 1.8+ datetime-indexed payload ordering on `createdAt`.
+Write canonical UTC ISO timestamps with `Date.toISOString()`. Collection
+creation and provider adoption install the datetime index idempotently, and
+the first ordered read ensures it exists on older collections.
+
+Qdrant's ordered scroll does not support a secondary logical-ID sort or
+normal point-ID pagination with payload ordering. The implementation uses
+a strict datetime range to advance the ordered scroll, and resolves the
+boundary timestamp group with a filtered point-ID scroll, retaining at most
+the remaining page size. The undated tail uses the same bounded selection.
+This avoids scanning the dated collection on normal history queries, but a
+very large equal-timestamp group (or undated tail) may require scanning that
+group to resolve logical ID order. Scope and metadata filters are applied
+on the server and checked again before returning records.

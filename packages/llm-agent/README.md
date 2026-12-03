@@ -243,3 +243,43 @@ See [embedding throttling and hub migration](../../docs/EMBEDDER_THROTTLING.md).
 ## Prompt caching
 
 `CallOptions`, `LLMCallOptions`, and `LLMProviderConfig` carry only `promptCaching?: boolean` for prompt caching. The effective setting is `options.promptCaching ?? config.promptCaching ?? true`; each provider owns its caching mechanism. `false` disables client-controlled caching; automatic provider caching may remain active. `addTokenUsage` preserves optional `cachedInputTokens` and `cacheCreationInputTokens`, including per-model sums. These are breakdown counters and must not be added to normalized prompt totals again. See [prompt caching](../../docs/PROMPT_CACHING.md).
+
+## Ordered record reads
+
+Use the optional `IRagOrderedReader` capability (detect it with
+`isRagOrderedReader`) to retrieve history without embedding a query or
+scanning and sorting the collection:
+
+```ts
+import { isRagOrderedReader } from '@mcp-abap-adt/llm-agent';
+
+if (isRagOrderedReader(rag)) {
+  const result = await rag.readOrdered(
+    { field: 'createdAt', direction: 'desc', limit: 25 },
+    { ragFilter: { owner: { scope: 'session', sessionId } } },
+  );
+  if (!result.ok) throw result.error;
+  // result.value.records are the newest records; pass result.value.nextCursor
+  // with the same field, direction, and scope to continue.
+}
+```
+
+Write `metadata.createdAt` as a canonical UTC ISO string (for example,
+`2026-01-01T00:00:00.000Z`, from `Date.toISOString()`); omit it when the
+date is not known. Other timestamp formats are outside the portable contract.
+Both directions place undated records last and break ties by binary logical
+record ID in the requested direction. The positive integer `limit` is
+required and has no library-defined default or maximum. Only the absence of
+`nextCursor` signals completion; a final page can be empty. Cursors are opaque
+and can be reused with a different page size, but not a different direction or
+scope. A read is not a snapshot across concurrent mutations.
+
+Records have `id`, `text`, and `metadata`, without vectors. Like scan, reads
+include expired records. The optional `filter` uses strict string equality on
+`userId`, `sessionId`, and `namespace`; it narrows, never widens, the positive
+caller identity and namespace in `CallOptions.ragFilter`. Chunked turns are
+individual records; use their metadata to reconstruct turns if needed.
+
+Both in-process stores maintain an ordered index as records are written,
+replaced, deleted, or cleared; pages seek into that index without sorting
+the entire collection.

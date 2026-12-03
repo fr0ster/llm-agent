@@ -1,5 +1,5 @@
 import { createCatalogTableSql } from './catalog.js';
-import { createExtensionSql, quoteIdent } from './schema.js';
+import { createExtensionSql, orderedIndexSql, quoteIdent } from './schema.js';
 
 /** Default table of the `shared` layout: one documents table for all collections. */
 export const SHARED_DOCUMENTS_TABLE = 'rag_documents';
@@ -34,6 +34,7 @@ export function sharedLayoutSql(opts: {
       opts.documentsTable ?? SHARED_DOCUMENTS_TABLE,
       opts.dimension,
     ),
+    ...orderedIndexSql(opts.documentsTable ?? SHARED_DOCUMENTS_TABLE, 'shared'),
   ]
     .map((statement) => `${statement};`)
     .join('\n');

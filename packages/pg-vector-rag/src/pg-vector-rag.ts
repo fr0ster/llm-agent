@@ -20,16 +20,21 @@ import {
   FallbackQueryEmbedding,
   INVALID_ARGUMENT,
   type IRagFilteredDeleter,
+  type IRagOrderedReader,
   type IRagScanner,
   listCursorScope,
   listMetadata,
   matchesRagIdentity,
   matchesScanFilter,
+  orderedKey,
   prepareList,
+  prepareOrderedRead,
   QueryEmbedding,
   RagError,
   type RagListPage,
   type RagListParams,
+  type RagOrderedReadPage,
+  type RagOrderedReadParams,
   type RagScanFilter,
   type RagScanPage,
   ragIdentityFilter,
@@ -52,6 +57,7 @@ import {
   assertCollectionName,
   createExtensionSql,
   fragmentOrdinalMigrationSql,
+  orderedIndexSql,
   qualifiedTable,
 } from './schema.js';
 import { checkSharedTables } from './shared-check.js';
@@ -154,7 +160,9 @@ export async function createPgClient(
   return openPgClient(PoolCtor, args, cfg.onPoolError);
 }
 
-export class PgVectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
+export class PgVectorRag
+  implements IRag, IRagScanner, IRagFilteredDeleter, IRagOrderedReader
+{
   private readonly cache: StoreCache;
   private readonly listStore: string;
   private listIdentity?: string | Promise<string>;
@@ -222,9 +230,10 @@ export class PgVectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
 
   async ensureSchema(): Promise<void> {
     if (this.schemaReady) return;
-    await withPgConnection(await this.clientPromise, (connection) =>
-      this.ensureSchemaOn(connection),
-    );
+    await withPgConnection(await this.clientPromise, async (connection) => {
+      await this.ensureSchemaOn(connection);
+      await this.ensureFragmentOrdinal(connection);
+    });
   }
 
   private async ensureSchemaOn(client: PgClient): Promise<void> {
@@ -248,6 +257,8 @@ export class PgVectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
       return;
     this.ordinalSchema ??= (async () => {
       await client.query(fragmentOrdinalMigrationSql(this.collectionName));
+      for (const ddl of orderedIndexSql(this.collectionName))
+        await client.query(ddl);
     })().catch((error) => {
       this.ordinalSchema = undefined;
       throw error;
@@ -538,6 +549,71 @@ export class PgVectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
           error instanceof RagError
             ? error
             : this.failure(error, 'QUERY_ERROR'),
+      };
+    }
+  }
+
+  async readOrdered(
+    params: RagOrderedReadParams,
+    options?: CallOptions,
+  ): Promise<Result<RagOrderedReadPage, RagError>> {
+    try {
+      if (options?.signal?.aborted) throw new RagError('Aborted', 'ABORTED');
+      const store = await this.resolvedListStore(options?.signal);
+      const prepared = prepareOrderedRead(store, params, options);
+      if (prepared.conflict) return { ok: true, value: { records: [] } };
+      const client = await this.clientPromise;
+      if (options?.signal?.aborted) throw new RagError('Aborted', 'ABORTED');
+      const records: RagOrderedReadPage['records'] = [];
+      for (const phase of ['dated', 'missing'] as const) {
+        if (phase === 'dated' && prepared.after?.date === null) continue;
+        let after = prepared.after;
+        while (records.length < params.limit) {
+          const limit = params.limit - records.length;
+          const stmt = this.sql.orderedPage(
+            { ...params, limit },
+            phase,
+            after,
+            prepared.filter,
+            prepared.identity,
+          );
+          const { rows } = await queryPg(
+            client,
+            stmt.sql,
+            stmt.params,
+            options?.signal,
+          );
+          if (options?.signal?.aborted)
+            throw new RagError('Aborted', 'ABORTED');
+          for (const row of rows) {
+            const record = {
+              id: String(row.id),
+              text: String(row.text ?? ''),
+              metadata: withId(row),
+            };
+            after = orderedKey(record);
+            if (prepared.matches(record.metadata)) records.push(record);
+          }
+          if (rows.length < limit) break;
+        }
+      }
+      const last = records[records.length - 1];
+      return {
+        ok: true,
+        value: {
+          records,
+          ...(last && records.length === params.limit
+            ? { nextCursor: prepared.cursor(orderedKey(last)) }
+            : {}),
+        },
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error:
+          error instanceof RagError
+            ? error
+            : this.scanFailure(error, 'QUERY_ERROR'),
       };
     }
   }

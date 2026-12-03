@@ -2,9 +2,16 @@ import {
   INVALID_ARGUMENT,
   RagError,
   type RagIdentityFilter,
+  type RagOrderedKey,
+  type RagOrderedReadParams,
   type RagScanFilter,
 } from '@mcp-abap-adt/llm-agent';
-import { createTableSql, qualifiedTable, quoteIdent } from './schema.js';
+import {
+  createTableSql,
+  ORDERED_DATE,
+  qualifiedTable,
+  quoteIdent,
+} from './schema.js';
 
 export type SqlStatement = { sql: string; params: unknown[] };
 
@@ -18,6 +25,13 @@ export interface PgSearchFilter {
 
 /** The SQL a `PgVectorRag` sends, per table layout. */
 export interface PgStoreSql {
+  orderedPage(
+    params: RagOrderedReadParams,
+    phase: 'dated' | 'missing',
+    after: RagOrderedKey | undefined,
+    filter: RagScanFilter,
+    identity?: RagIdentityFilter,
+  ): SqlStatement;
   listPage(
     after: string | undefined,
     limit: number,
@@ -152,6 +166,7 @@ function filterConditions(
   params: unknown[],
   metadata: string,
   stringsOnly = true,
+  includeExpiry = true,
 ): string[] {
   const conditions: string[] = [];
   const text = (key: string): string =>
@@ -186,6 +201,7 @@ function filterConditions(
     params.push(filter.namespace);
     conditions.push(`${text('namespace')} = $${params.length}`);
   }
+  if (!includeExpiry) return conditions;
   params.push(filter.nowSecs);
   conditions.push(
     `COALESCE(CASE WHEN jsonb_typeof(${metadata}->'ttl') = 'number' THEN (${metadata}->>'ttl')::float8 END, 'infinity'::float8) >= $${params.length}`,
@@ -231,6 +247,8 @@ export function perCollectionStoreSql(
 ): PgStoreSql {
   const table = quoteIdent(collection);
   return {
+    orderedPage: (params, phase, after, filter, identity) =>
+      orderedSql(table, [], params, phase, after, filter, identity),
     listPage: (after, limit, includeText, filter) =>
       listSql(table, [], after, limit, includeText, filter),
     layout: 'per-collection',
@@ -291,6 +309,8 @@ export function sharedStoreSql(
 ): PgStoreSql {
   const table = qualifiedTable(documentsTable, schema);
   return {
+    orderedPage: (params, phase, after, filter, identity) =>
+      orderedSql(table, [collection], params, phase, after, filter, identity),
     listPage: (after, limit, includeText, filter) =>
       listSql(table, [collection], after, limit, includeText, filter),
     layout: 'shared',
@@ -367,6 +387,52 @@ function listSql(
   conditions.push(...scanFilterConditions(filter, params));
   return {
     sql: `SELECT "id", "metadata"${includeText ? ', "text"' : ''} FROM ${table}${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''} ORDER BY "id" COLLATE "C" LIMIT ${limit}`,
+    params,
+  };
+}
+
+function orderedSql(
+  table: string,
+  args: string[],
+  opts: RagOrderedReadParams,
+  phase: 'dated' | 'missing',
+  after: RagOrderedKey | undefined,
+  filter: RagScanFilter,
+  identity?: RagIdentityFilter,
+): SqlStatement {
+  const params: string[] = args;
+  const conditions = ['"fragment_ordinal" = 0'];
+  if (params.length) conditions.push('"collection" = $1');
+  conditions.push(...scanFilterConditions(filter, params));
+  conditions.push(
+    ...filterConditions(
+      { identity, nowSecs: 0 },
+      params,
+      '"metadata"',
+      true,
+      false,
+    ),
+  );
+  const date = ORDERED_DATE;
+  const id = '"id" COLLATE "C"';
+  const direction = opts.direction === 'asc' ? 'ASC' : 'DESC';
+  const op = direction === 'ASC' ? '>' : '<';
+  // Separate the dated and undated ranges so the B-tree can seek directly
+  // to the tuple rather than rescanning earlier pages through an OR predicate.
+  conditions.push(`${date} IS ${phase === 'dated' ? 'NOT ' : ''}NULL`);
+  if (after && (after.date === null) === (phase === 'missing')) {
+    if (after.date === null) {
+      params.push(after.id);
+      conditions.push(`${id} ${op} $${params.length}`);
+    } else {
+      params.push(after.date, after.id);
+      conditions.push(
+        `(${date}, ${id}) ${op} ($${params.length - 1}, $${params.length})`,
+      );
+    }
+  }
+  return {
+    sql: `SELECT "id", "text", "metadata" FROM ${table} WHERE ${conditions.join(' AND ')} ORDER BY ${date} ${direction} NULLS LAST, ${id} ${direction} LIMIT ${opts.limit}`,
     params,
   };
 }

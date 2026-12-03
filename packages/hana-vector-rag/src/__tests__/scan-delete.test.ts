@@ -16,6 +16,7 @@ import {
   registerRawRecordInsert,
   seedLegacyRagRecord,
 } from '@mcp-abap-adt/llm-agent/testing/rag-filter-conformance';
+import { orderedReadConformance } from '@mcp-abap-adt/llm-agent/testing/rag-ordered-read-conformance';
 import {
   CONFORMANCE_EMBEDDING_DIM,
   conformanceEmbedder,
@@ -468,5 +469,25 @@ for (const layout of ['shared', 'per-collection'] as const) {
         }
       });
     }
+  });
+}
+
+for (const layout of ['shared', 'per-collection'] as const) {
+  it(`HanaVectorRag ordered read (${layout})`, async () => {
+    const hana = storingHana({ dimension: DIM });
+    await orderedReadConformance(open(hana, 'ordered', layout));
+    const queries = hana.statements.filter(
+      (sql) => sql.includes('ORDER BY CASE WHEN') && sql.includes('createdAt'),
+    );
+    assert.ok(
+      queries.some(
+        (sql) =>
+          sql.includes('RETURNING NVARCHAR(5000)') &&
+          sql.includes('DESC NULLS LAST, TO_BINARY("ID") DESC'),
+      ),
+    );
+    assert.ok(queries.some((sql) => sql.includes('TO_BINARY(?)')));
+    assert.ok(queries.some((sql) => sql.endsWith('LIMIT 1001')));
+    assert.ok(queries.every((sql) => !sql.includes('OFFSET')));
   });
 }

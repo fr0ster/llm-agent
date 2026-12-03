@@ -9,6 +9,11 @@ import type {
   RagListPage,
   RagListParams,
 } from '../interfaces/rag.js';
+import type {
+  IRagOrderedReader,
+  RagOrderedReadPage,
+  RagOrderedReadParams,
+} from '../interfaces/rag-ordered-read.js';
 import {
   assertNonEmptyFilter,
   type IRagFilteredDeleter,
@@ -31,6 +36,7 @@ import {
 } from './identity-filter.js';
 import { InvertedIndex } from './inverted-index.js';
 import { listKeyedPage } from './list-support.js';
+import { OrderedRecordIndex } from './ordered-record-index.js';
 import type { IDocumentEnricher, IQueryPreprocessor } from './preprocessor.js';
 import {
   FallbackQueryEmbedding,
@@ -81,7 +87,10 @@ export interface VectorRagConfig extends RecordEmbeddingConfig {
   documentEnrichers?: IDocumentEnricher[];
 }
 
-export class VectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
+export class VectorRag
+  implements IRag, IRagScanner, IRagFilteredDeleter, IRagOrderedReader
+{
+  private readonly ordered = new OrderedRecordIndex();
   private readonly listStore = listStoreId();
   private records: (StoredRecord | null)[] = [];
   private readonly namespace?: string;
@@ -187,6 +196,7 @@ export class VectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
           slot.vector = vector;
           slot.extraVectors = extraVectors;
           slot.metadata = merged;
+          this.ordered.put(slot);
           return { ok: true, value: undefined };
         }
       }
@@ -205,6 +215,7 @@ export class VectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
         slot.vector = vector;
         slot.extraVectors = extraVectors;
         slot.metadata = tagRagMetadata({ ...slot.metadata, ...metadata });
+        this.ordered.put(slot);
         return { ok: true, value: undefined };
       }
     }
@@ -212,21 +223,25 @@ export class VectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
     // Reuse a tombstone slot if available
     const freeIdx = this.records.indexOf(null);
     if (freeIdx !== -1) {
-      this.records[freeIdx] = {
+      const record = {
         id: this.newRecordId(),
         text,
         vector,
         extraVectors,
         metadata,
       };
+      this.records[freeIdx] = record;
+      this.ordered.put(record);
     } else {
-      this.records.push({
+      const record = {
         id: this.newRecordId(),
         text,
         vector,
         extraVectors,
         metadata,
-      });
+      };
+      this.records.push(record);
+      this.ordered.put(record);
     }
     return { ok: true, value: undefined };
   }
@@ -450,6 +465,18 @@ export class VectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
     }
   }
 
+  async readOrdered(
+    params: RagOrderedReadParams,
+    options?: CallOptions,
+  ): Promise<Result<RagOrderedReadPage, RagError>> {
+    return this.ordered.read(
+      this.listStore,
+      (m) => this.inStore(m),
+      params,
+      options,
+    );
+  }
+
   async scan(
     opts?: { filter?: RagScanFilter; pageSize?: number; cursor?: string },
     options?: CallOptions,
@@ -480,6 +507,7 @@ export class VectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
         this.inStore(r.metadata) &&
         matchesScanFilter(r.metadata, filter)
       ) {
+        this.ordered.remove(r.metadata.id ?? r.id);
         this.records[i] = null;
         deleted++;
       }
@@ -533,6 +561,7 @@ export class VectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
         for (let i = 0; i < this.records.length; i++) {
           const r = this.records[i];
           if (r !== null && (r.metadata.id ?? r.id) === id) {
+            this.ordered.remove(r.metadata.id ?? r.id);
             this.records[i] = null;
             return { ok: true, value: true };
           }
@@ -541,6 +570,7 @@ export class VectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
       },
       clearAll: async () => {
         this.records.length = 0;
+        this.ordered.clear();
         return { ok: true, value: undefined };
       },
       upsertPrecomputedRaw: async (id, text, vector, metadata, options) => {
@@ -556,5 +586,6 @@ export class VectorRag implements IRag, IRagScanner, IRagFilteredDeleter {
 
   clear(): void {
     this.records.length = 0;
+    this.ordered.clear();
   }
 }

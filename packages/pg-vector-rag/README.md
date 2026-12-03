@@ -273,3 +273,20 @@ Retrieval applies the collection owner's record filter before top-k; `roleId` is
 not a record identity key. Access-check errors deny access.
 
 Role deletion and collection binding lock the same role row in a transaction.
+
+## Ordered record reads
+
+`PgVectorRag.readOrdered` implements the core `IRagOrderedReader` contract
+for canonical UTC ISO `metadata.createdAt` values in both table layouts.
+It uses primary-fragment metadata, a timestamp/ID keyset cursor, binary
+collation, and partial B-tree expression indexes for both directions
+(undated records always last). Caller scope and filters are applied in SQL.
+
+Automatic per-collection schema setup and provider collection creation
+install the indexes idempotently. New shared-layout deployments get them
+from `sharedLayoutSql` / `ddl/shared-layout.sql`. Existing shared deployments
+must apply `ddl/migrations/002-ordered-created-at.sql` after the fragment
+ordinal migration; for a custom table/schema or an externally managed
+per-collection table, run the statements from
+`orderedIndexSql(table, layout, schema)` with a DDL-capable deployment user.
+Shared-layout application connections continue to issue no DDL.

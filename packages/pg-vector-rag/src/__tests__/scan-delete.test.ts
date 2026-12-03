@@ -15,6 +15,7 @@ import {
   registerRawRecordInsert,
   seedLegacyRagRecord,
 } from '@mcp-abap-adt/llm-agent/testing/rag-filter-conformance';
+import { orderedReadConformance } from '@mcp-abap-adt/llm-agent/testing/rag-ordered-read-conformance';
 import {
   CONFORMANCE_EMBEDDING_DIM,
   conformanceEmbedder,
@@ -463,5 +464,19 @@ for (const layout of ['shared', 'per-collection'] as const) {
         }
       });
     }
+  });
+}
+
+for (const layout of ['shared', 'per-collection'] as const) {
+  it(`PgVectorRag ordered read (${layout})`, async () => {
+    const pg = fake();
+    await orderedReadConformance(open(pg, 'ordered', layout));
+    const queries = pg.statements.filter(
+      (sql) => sql.includes('ORDER BY (CASE WHEN') && sql.includes('createdAt'),
+    );
+    assert.ok(queries.some((sql) => sql.includes('DESC NULLS LAST')));
+    assert.ok(queries.some((sql) => sql.endsWith('LIMIT 1001')));
+    assert.ok(queries.some((sql) => /\) [<>] \(\$\d+, \$\d+\)/.test(sql)));
+    assert.ok(queries.every((sql) => !sql.includes('OFFSET')));
   });
 }
