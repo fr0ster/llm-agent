@@ -1,5 +1,12 @@
 # @mcp-abap-adt/qdrant-rag
 
+## 33.2.0
+
+### Minor Changes
+
+- 67e11c7: Add the optional `IRagOrderedReader` capability for scoped, cursor-based reads of records by `metadata.createdAt`. Support ascending and descending order, deterministic ID ties, undated records last, and caller-selected page sizes in both in-process stores and all three database backends. Include a PostgreSQL shared-layout index migration and idempotent Qdrant datetime index creation.
+- Peer dependency `@mcp-abap-adt/llm-agent` ^35.8.0: the ordered read uses its `prepareOrderedRead` and `compareOrderedKeys`.
+
 ## 33.1.1
 
 ### Patch Changes
