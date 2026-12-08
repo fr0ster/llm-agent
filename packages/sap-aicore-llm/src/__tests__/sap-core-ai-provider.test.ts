@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import type { IBearerCredential } from '@mcp-abap-adt/interfaces-auth';
 import {
   httpStatusOf,
   isThrottledError,
+  type LLMCallOptions,
   type LLMResponse,
   type Message,
   resetQuotaGates,
   WaitAsTold,
 } from '@mcp-abap-adt/llm-agent';
 import {
+  type LlmModelParams,
   OrchestrationClient,
   OrchestrationResponse,
   OrchestrationStream,
@@ -18,6 +20,7 @@ import {
 } from '@sap-ai-sdk/orchestration';
 import {
   orchestrationModelParams,
+  type SapCoreAIConfig,
   SapCoreAIProvider,
 } from '../sap-core-ai-provider.js';
 
@@ -685,17 +688,266 @@ describe('orchestrationModelParams', () => {
   it('sends the configured ones, temperature 0 included', () => {
     assert.deepEqual(
       orchestrationModelParams(
-        { maxTokens: 100, temperature: 0, reasoningEffort: 'high' },
+        { maxTokens: 100, temperature: 0, topP: 0.9, reasoningEffort: 'high' },
         true,
       ),
       {
         max_tokens: 100,
         temperature: 0,
+        top_p: 0.9,
         reasoning_effort: 'high',
         tool_choice: 'auto',
       },
     );
   });
+});
+
+describe('SapCoreAIProvider — unsupported sampling', () => {
+  const messages: Message[] = [{ role: 'user', content: 'hi' }];
+  const tools = [{ type: 'function', function: { name: 'lookup' } }];
+
+  function httpError(message: string, status = 400): Error {
+    // The SDK wraps the axios error; stream HTTP errors have already been
+    // parsed into the same JSON body shape by the SDK's handleStreamError.
+    return new Error(`Request failed with status code ${status}.`, {
+      cause: { response: { status, data: { error: { message } } } },
+    });
+  }
+
+  function mockCompletions(
+    t: TestContext,
+    fail: (params: LlmModelParams, attempt: number) => Error | undefined,
+  ) {
+    const requests: LlmModelParams[] = [];
+    function record(client: OrchestrationClient) {
+      // biome-ignore lint/complexity/useLiteralKeys: inspect SDK's private config with its static type
+      const config = client['config'];
+      assert.ok(
+        typeof config === 'object' &&
+          !Array.isArray(config) &&
+          'promptTemplating' in config,
+      );
+      const params = config.promptTemplating.model.params ?? {};
+      requests.push({ ...params });
+      const error = fail(params, requests.length);
+      if (error) throw error;
+    }
+    t.mock.method(
+      OrchestrationClient.prototype,
+      'chatCompletion',
+      async function (this: OrchestrationClient) {
+        record(this);
+        return completion('ok');
+      },
+    );
+    t.mock.method(
+      OrchestrationClient.prototype,
+      'stream',
+      async function (this: OrchestrationClient) {
+        record(this);
+        const response =
+          new OrchestrationStreamResponse<OrchestrationStreamChunkResponse>({
+            data: {},
+            headers: {},
+            status: 200,
+          });
+        response.stream = new OrchestrationStream(async function* () {
+          yield new OrchestrationStreamChunkResponse({
+            request_id: 'request',
+            final_result: {
+              id: 'completion',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: 'test',
+              choices: [
+                { index: 0, delta: { content: 'ok' }, finish_reason: 'stop' },
+              ],
+            },
+          });
+        }, new AbortController());
+        return response;
+      },
+    );
+    return requests;
+  }
+
+  function provider(model: string, config?: Partial<SapCoreAIConfig>) {
+    return new SapCoreAIProvider({
+      model,
+      apiBaseUrl,
+      credential: testCredential(),
+      transientMaxRetries: 0,
+      ...config,
+    });
+  }
+
+  async function call(
+    p: SapCoreAIProvider,
+    stream: boolean,
+    options?: LLMCallOptions,
+  ) {
+    if (!stream) return (await p.chat(messages, tools, options)).content;
+    let content = '';
+    for await (const chunk of p.streamChat(messages, tools, options))
+      content += chunk.content;
+    return content;
+  }
+
+  const unsupportedMessages = [
+    {
+      model: 'gpt-6.1-sol',
+      parameter: 'temperature',
+      message:
+        "Unsupported parameter: 'temperature' is not supported with this model. Originally encountered status code: 400.",
+    },
+    {
+      model: 'gpt-6.1-sol',
+      parameter: 'top_p',
+      message:
+        "Unsupported parameter: 'top_p' is not supported with this model. Originally encountered status code: 400.",
+    },
+    ...['gpt-5.6-sol', 'gpt-5.6-terra'].flatMap((model) => [
+      {
+        model,
+        parameter: 'temperature',
+        message: `${model} doesn't support temperature=0.7 while reasoning is active`,
+      },
+      {
+        model,
+        parameter: 'top_p',
+        message: `${model} only supports logprobs, top_p, top_logprobs when reasoning_effort resolves to 'none', ...`,
+      },
+    ]),
+  ] as const;
+
+  for (const stream of [false, true]) {
+    for (const { model, parameter, message } of unsupportedMessages) {
+      it(`drops ${parameter} for ${model}, stream=${stream}, and remembers it only for that model`, async (t) => {
+        const warnings: string[] = [];
+        const p = provider(model, {
+          temperature: 0.7,
+          maxTokens: 100,
+          reasoningEffort: 'low',
+          log: {
+            debug: () => {},
+            error: () => {},
+            warn: (message) => warnings.push(message),
+          },
+        });
+        const requests = mockCompletions(t, (_params, attempt) =>
+          attempt === 1 ? httpError(`400 - LLM Module: ${message}`) : undefined,
+        );
+        const options = { topP: 0.9 };
+        const initial = {
+          temperature: 0.7,
+          top_p: 0.9,
+          max_tokens: 100,
+          reasoning_effort: 'low',
+          tool_choice: 'auto',
+        };
+        const expected = Object.fromEntries(
+          Object.entries(initial).filter(([key]) => key !== parameter),
+        );
+        assert.equal(await call(p, stream, options), 'ok');
+        assert.deepEqual(requests, [initial, expected]);
+        assert.equal(await call(p, !stream, options), 'ok');
+        p.setModelOverride('gpt-4o');
+        assert.equal(await call(p, stream, options), 'ok');
+        assert.equal(await call(p, stream, options), 'ok');
+        assert.equal(
+          await call(
+            provider(model, {
+              temperature: 0.7,
+              maxTokens: 100,
+              reasoningEffort: 'low',
+            }),
+            stream,
+            options,
+          ),
+          'ok',
+        );
+        assert.deepEqual(requests, [
+          initial,
+          expected,
+          expected,
+          initial,
+          expected,
+          initial,
+        ]);
+        assert.equal(warnings.length, 1);
+        assert.ok(warnings[0].includes(parameter));
+        assert.ok(warnings[0].includes(model));
+      });
+    }
+
+    for (const [message, status] of [
+      [
+        "Invalid type for 'temperature': expected a decimal, but got a string",
+        400,
+      ],
+      ['max_tokens must be at most 500', 400],
+      ["Unsupported parameter: 'top_p' is not supported with this model.", 400],
+      [
+        "Unsupported parameter: 'temperature' is not supported with this model.",
+        403,
+      ],
+    ] as const) {
+      it(`does not retry ${status}: ${message}, stream=${stream}`, async (t) => {
+        const p = provider('test', { temperature: 0.7 });
+        const requests = mockCompletions(t, (_params, attempt) =>
+          attempt === 1 ? httpError(message, status) : undefined,
+        );
+        await assert.rejects(
+          call(p, stream),
+          (error) =>
+            error instanceof Error &&
+            httpStatusOf(error) === status &&
+            error.message.includes(message),
+        );
+        assert.equal(requests.length, 1);
+        assert.equal(await call(p, stream), 'ok');
+        assert.deepEqual(requests, [
+          { temperature: 0.7, tool_choice: 'auto' },
+          { temperature: 0.7, tool_choice: 'auto' },
+        ]);
+      });
+    }
+
+    it(`omits unset sampling and preserves accepted sampling, stream=${stream}`, async (t) => {
+      const requests = mockCompletions(t, () => undefined);
+      await call(provider('test'), stream);
+      const p = provider('test', { temperature: 1, topP: 0.9 });
+      await call(p, stream);
+      await call(p, stream);
+      assert.deepEqual(requests, [
+        { tool_choice: 'auto' },
+        { temperature: 1, top_p: 0.9, tool_choice: 'auto' },
+        { temperature: 1, top_p: 0.9, tool_choice: 'auto' },
+      ]);
+    });
+
+    it(`retries only once but remembers both rejected parameters, stream=${stream}`, async (t) => {
+      const p = provider('test', {
+        temperature: 0.7,
+        topP: 0.9,
+        log: { debug: () => {}, error: () => {}, warn: () => {} },
+      });
+      const requests = mockCompletions(t, (_params, attempt) =>
+        attempt <= 2
+          ? httpError(
+              `Unsupported parameter: '${attempt === 1 ? 'temperature' : 'top_p'}' is not supported with this model.`,
+            )
+          : undefined,
+      );
+      await assert.rejects(call(p, stream), /Unsupported parameter: 'top_p'/);
+      assert.deepEqual(requests, [
+        { temperature: 0.7, top_p: 0.9, tool_choice: 'auto' },
+        { top_p: 0.9, tool_choice: 'auto' },
+      ]);
+      assert.equal(await call(p, stream), 'ok');
+      assert.deepEqual(requests[2], { tool_choice: 'auto' });
+    });
+  }
 });
 
 describe('SapCoreAIProvider.extractErrorDetail', () => {

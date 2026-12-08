@@ -133,12 +133,15 @@ export interface SapCoreAIConfig extends LLMProviderConfig {
   model?: string;
   /** Temperature for generation. Unset: not sent, the model default applies. */
   temperature?: number;
+  /** Nucleus sampling for generation. Unset: not sent. */
+  topP?: number;
   /** Max tokens for generation. Unset: not sent, the model default applies. */
   maxTokens?: number;
   /** SAP AI Core resource group */
   resourceGroup?: string;
   /** Optional logger */
   log?: {
+    warn?(message: string): void;
     debug(message: string, meta?: Record<string, unknown>): void;
     error(message: string, meta?: Record<string, unknown>): void;
   };
@@ -174,22 +177,85 @@ export async function buildDestination(cfg: {
  * (gpt-5, o-series and claude-opus-4-7+ reject any temperature but 1).
  */
 export function orchestrationModelParams(
-  cfg: Pick<LLMProviderConfig, 'maxTokens' | 'temperature' | 'reasoningEffort'>,
+  cfg: Pick<
+    SapCoreAIConfig,
+    'maxTokens' | 'temperature' | 'topP' | 'reasoningEffort'
+  >,
   hasTools: boolean,
 ): {
   max_tokens?: number;
   temperature?: number;
+  top_p?: number;
   reasoning_effort?: LLMProviderConfig['reasoningEffort'];
   tool_choice?: 'auto';
 } {
   return {
     ...(cfg.maxTokens !== undefined ? { max_tokens: cfg.maxTokens } : {}),
     ...(cfg.temperature !== undefined ? { temperature: cfg.temperature } : {}),
+    ...(cfg.topP !== undefined ? { top_p: cfg.topP } : {}),
     ...(cfg.reasoningEffort !== undefined
       ? { reasoning_effort: cfg.reasoningEffort }
       : {}),
     ...(hasTools ? { tool_choice: 'auto' } : {}),
   };
+}
+
+type SamplingParameter = 'temperature' | 'top_p';
+type ModelParams = ReturnType<typeof orchestrationModelParams>;
+
+/** The SDK wraps the HTTP error and parses streaming HTTP error bodies as JSON. */
+function samplingErrorMessage<T>(error: T): string | undefined {
+  if (!error || typeof error !== 'object') return;
+  if ('response' in error) {
+    const response = error.response;
+    if (response && typeof response === 'object' && 'data' in response) {
+      const data = response.data;
+      if (typeof data === 'string') return data;
+      if (data && typeof data === 'object') {
+        const detail = 'error' in data ? data.error : data;
+        if (
+          detail &&
+          typeof detail === 'object' &&
+          'message' in detail &&
+          typeof detail.message === 'string'
+        ) {
+          return detail.message;
+        }
+      }
+    }
+  }
+  return error instanceof Error ? error.message : undefined;
+}
+
+function unsupportedSamplingParameter(
+  error: object | undefined,
+): SamplingParameter | undefined {
+  if (httpStatusOf(error) !== 400) return;
+  const cause = error && 'cause' in error ? error.cause : undefined;
+  for (const current of [cause, error]) {
+    const message = samplingErrorMessage(current);
+    if (!message) continue;
+    const unsupported =
+      /Unsupported parameter: '(temperature|top_p)' is not supported with this model\b/i.exec(
+        message,
+      );
+    if (unsupported)
+      return unsupported[1].toLowerCase() === 'temperature'
+        ? 'temperature'
+        : 'top_p';
+    if (
+      /\bdoesn't support temperature=[^\s]+ while reasoning is active\b/i.test(
+        message,
+      )
+    )
+      return 'temperature';
+    if (
+      /\bonly supports logprobs, top_p, top_logprobs when reasoning_effort resolves to 'none'/i.test(
+        message,
+      )
+    )
+      return 'top_p';
+  }
 }
 
 /**
@@ -213,6 +279,55 @@ export class SapCoreAIProvider extends BaseLLMProvider<SapCoreAIConfig> {
   private modelsCacheExpiry = 0;
   private static readonly MODELS_CACHE_TTL_MS = 300_000; // 5 min
   private modelOverride?: string;
+  private readonly unsupportedSampling = new Map<
+    string,
+    Set<SamplingParameter>
+  >();
+
+  private modelParams(
+    model: string,
+    hasTools: boolean,
+    options?: LLMCallOptions,
+  ): ModelParams {
+    const params = orchestrationModelParams(
+      {
+        maxTokens: this.config.maxTokens,
+        temperature: this.config.temperature,
+        topP: options?.topP ?? this.config.topP,
+        reasoningEffort:
+          options?.reasoningEffort ?? this.config.reasoningEffort,
+      },
+      hasTools,
+    );
+    for (const parameter of this.unsupportedSampling.get(model) ?? [])
+      delete params[parameter];
+    return params;
+  }
+
+  private samplingRetry(
+    model: string,
+    sentParams: () => ModelParams | undefined,
+  ) {
+    let retried = false;
+    return (error: object | undefined): boolean => {
+      const parameter = unsupportedSamplingParameter(error);
+      if (!parameter || sentParams()?.[parameter] === undefined) return false;
+      let unsupported = this.unsupportedSampling.get(model);
+      if (!unsupported) {
+        unsupported = new Set();
+        this.unsupportedSampling.set(model, unsupported);
+      }
+      if (!unsupported.has(parameter)) {
+        unsupported.add(parameter);
+        const message = `SAP AI Core orchestration: dropping unsupported ${parameter} for model ${model}`;
+        if (this.log?.warn) this.log.warn(message);
+        else console.warn(message);
+      }
+      if (retried) return false;
+      retried = true;
+      return true;
+    };
+  }
 
   private static summarizeMessages(
     messages: Message[],
@@ -313,6 +428,7 @@ export class SapCoreAIProvider extends BaseLLMProvider<SapCoreAIConfig> {
       // response to the wrong in-flight request when concurrent requests share
       // the same XSUAA user (mirrors streamChat's per-stream agent below).
       let client: ReturnType<SapCoreAIProvider['createClient']>;
+      let sentParams: ModelParams | undefined;
       let shape: ReturnType<typeof requestShape> | undefined;
       const response = await this.withThrottleRetry(
         async (handle) => {
@@ -392,14 +508,28 @@ export class SapCoreAIProvider extends BaseLLMProvider<SapCoreAIConfig> {
           });
           return result;
         },
-        { signal: options?.signal },
+        {
+          signal: options?.signal,
+          model,
+          retryImmediately: this.samplingRetry(model, () => sentParams),
+        },
         {
           prepare: async () => {
+            sentParams = undefined;
             const destination = await buildDestination({
               apiBaseUrl: this.config.apiBaseUrl,
               credential: this.config.credential,
             });
-            client = this.createClient(formatted, tools, destination, options);
+            const params = this.modelParams(model, !!tools?.length, options);
+            client = this.createClient(
+              formatted,
+              tools,
+              destination,
+              options,
+              model,
+              params,
+            );
+            sentParams = params;
           },
           opts: options,
           op: startOperation(options),
@@ -479,6 +609,7 @@ export class SapCoreAIProvider extends BaseLLMProvider<SapCoreAIConfig> {
         keepAlive: false,
       });
       let client: ReturnType<SapCoreAIProvider['createClient']>;
+      let sentParams: ModelParams | undefined;
       let shape: ReturnType<typeof requestShape> | undefined;
       const opened = await this.withThrottleRetry(
         async () =>
@@ -529,14 +660,28 @@ export class SapCoreAIProvider extends BaseLLMProvider<SapCoreAIConfig> {
               throw error;
             }
           }),
-        { signal: options?.signal },
+        {
+          signal: options?.signal,
+          model,
+          retryImmediately: this.samplingRetry(model, () => sentParams),
+        },
         {
           prepare: async () => {
+            sentParams = undefined;
             const destination = await buildDestination({
               apiBaseUrl: this.config.apiBaseUrl,
               credential: this.config.credential,
             });
-            client = this.createClient(formatted, tools, destination, options);
+            const params = this.modelParams(model, !!tools?.length, options);
+            client = this.createClient(
+              formatted,
+              tools,
+              destination,
+              options,
+              model,
+              params,
+            );
+            sentParams = params;
           },
           opts: options,
           op: startOperation(options),
@@ -836,10 +981,12 @@ export class SapCoreAIProvider extends BaseLLMProvider<SapCoreAIConfig> {
     tools: unknown[] | undefined,
     destination: SapCoreAIDestination,
     options?: LLMCallOptions,
+    model = this.modelOverride ?? this.model,
+    params = this.modelParams(model, !!tools?.length, options),
   ): OrchestrationClient {
     const caching = options?.promptCaching ?? this.config.promptCaching ?? true;
     const anthropic = /(?:^|[/.:-])(?:anthropic|claude)(?:[/.:-]|$)/i.test(
-      this.modelOverride ?? this.model,
+      model,
     );
     let template = messages;
     let cachedTools = tools as ChatCompletionTool[] | undefined;
@@ -912,17 +1059,9 @@ export class SapCoreAIProvider extends BaseLLMProvider<SapCoreAIConfig> {
     const orchConfig: OrchestrationModuleConfig = {
       promptTemplating: {
         model: {
-          name: this.modelOverride ?? this.model,
+          name: model,
           params: {
-            ...orchestrationModelParams(
-              {
-                maxTokens: this.config.maxTokens,
-                temperature: this.config.temperature,
-                reasoningEffort:
-                  options?.reasoningEffort ?? this.config.reasoningEffort,
-              },
-              !!tools?.length,
-            ),
+            ...params,
             ...(cachedTools?.length && !tools?.length
               ? { tool_choice: 'none' }
               : {}),
