@@ -68,11 +68,7 @@ for (const type of ['message_delta', 'message_stop']) {
         cache_creation_input_tokens: 0,
       },
     });
-    assert.deepEqual(chunk?.usage, {
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-    });
+    assert.equal(chunk?.usage, undefined);
     assert.deepEqual(mapper.tokenFacts(), {
       inputTokens: 17,
       outputTokens: 9,
@@ -83,7 +79,7 @@ for (const type of ['message_delta', 'message_stop']) {
   });
 }
 
-it('emits only increases across partial, empty, lower and repeated cumulative usage', () => {
+it('emits only increases, and no usage for partial, empty, lower or repeated cumulative usage', () => {
   const mapper = new AnthropicStreamMapper({ deltaUsage: true });
   mapper.map({
     type: 'message_start',
@@ -98,11 +94,10 @@ it('emits only increases across partial, empty, lower and repeated cumulative us
     { input_tokens: 16, output_tokens: 8 },
     { input_tokens: 17, output_tokens: 9 },
   ]) {
-    assert.deepEqual(mapper.map({ type: 'message_delta', usage })?.usage, {
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-    });
+    assert.equal(
+      mapper.map({ type: 'message_delta', usage })?.usage,
+      undefined,
+    );
   }
   assert.equal(mapper.map({ type: 'message_stop' })?.usage, undefined);
   assert.equal(mapper.tokenFacts().inputTokens, 17);
