@@ -104,6 +104,28 @@ it('emits only increases, and no usage for partial, empty, lower or repeated cum
   assert.equal(mapper.tokenFacts().outputTokens, 9);
 });
 
+it('emits no usage when a counter first appears as zero', () => {
+  const mapper = new AnthropicStreamMapper({ deltaUsage: true });
+  mapper.map({
+    type: 'message_start',
+    message: { usage: { input_tokens: 17, output_tokens: 9 } },
+  });
+  assert.equal(
+    mapper.map({
+      type: 'message_stop',
+      usage: { cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    })?.usage,
+    undefined,
+  );
+  assert.deepEqual(mapper.tokenFacts(), {
+    inputTokens: 17,
+    outputTokens: 9,
+    cachedInputTokens: 0,
+    cacheCreationInputTokens: 0,
+    tokensSource: 'provider',
+  });
+});
+
 for (const usage of [{ output_tokens: 0 }, undefined]) {
   const label = usage ? 'zero output' : 'missing usage';
   it(`merges final Bedrock metrics after a message_delta with ${label}`, () => {

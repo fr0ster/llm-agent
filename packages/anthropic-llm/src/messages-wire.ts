@@ -508,7 +508,7 @@ export class AnthropicStreamMapper {
         : merged;
       if (this.options?.deltaUsage) {
         // Bedrock reports cumulative counts. The agent sums usage chunks; an
-        // event that adds nothing carries no usage, never an all-zero one.
+        // event that adds no token carries no usage, never an all-zero one.
         const increase = {
           input_tokens: tokenDelta(
             this.usage.input_tokens,
@@ -527,7 +527,7 @@ export class AnthropicStreamMapper {
             previous.cache_creation_input_tokens,
           ),
         };
-        if (Object.values(increase).some((count) => count !== undefined))
+        if (Object.values(increase).some((count) => (count ?? 0) > 0))
           usage = normalizedUsage(increase);
       }
     }
