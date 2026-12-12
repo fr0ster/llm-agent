@@ -761,7 +761,11 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
         });
         const responsesMapper = new responses.OpenAIResponsesStreamMapper();
         let responsesFinished = false;
-        const anthropicMapper = new anthropic.AnthropicStreamMapper();
+        // deltaUsage keeps increases with anthropic-llm releases before it
+        // became the only form; the peer range still allows them.
+        const anthropicMapper = new anthropic.AnthropicStreamMapper({
+          deltaUsage: true,
+        });
         for await (const event of readStream(response, family, signal)) {
           if (event.data === '[DONE]') break;
           if (family === 'anthropic') {
