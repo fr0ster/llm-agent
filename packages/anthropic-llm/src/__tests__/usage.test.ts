@@ -42,7 +42,7 @@ const end =
 
 for (const type of ['message_delta', 'message_stop']) {
   it(`keeps positive cumulative counters when ${type} reports zero`, () => {
-    const mapper = new AnthropicStreamMapper({ deltaUsage: true });
+    const mapper = new AnthropicStreamMapper();
     const usage = {
       input_tokens: 17,
       output_tokens: 9,
@@ -80,7 +80,7 @@ for (const type of ['message_delta', 'message_stop']) {
 }
 
 it('emits only increases, and no usage for partial, empty, lower or repeated cumulative usage', () => {
-  const mapper = new AnthropicStreamMapper({ deltaUsage: true });
+  const mapper = new AnthropicStreamMapper();
   mapper.map({
     type: 'message_start',
     message: { usage: { input_tokens: 17, output_tokens: 1 } },
@@ -105,7 +105,7 @@ it('emits only increases, and no usage for partial, empty, lower or repeated cum
 });
 
 it('emits no usage when a counter first appears as zero', () => {
-  const mapper = new AnthropicStreamMapper({ deltaUsage: true });
+  const mapper = new AnthropicStreamMapper();
   mapper.map({
     type: 'message_start',
     message: { usage: { input_tokens: 17, output_tokens: 9 } },
@@ -129,7 +129,7 @@ it('emits no usage when a counter first appears as zero', () => {
 for (const usage of [{ output_tokens: 0 }, undefined]) {
   const label = usage ? 'zero output' : 'missing usage';
   it(`merges final Bedrock metrics after a message_delta with ${label}`, () => {
-    const mapper = new AnthropicStreamMapper({ deltaUsage: true });
+    const mapper = new AnthropicStreamMapper();
     assert.deepEqual(
       mapper.map({
         type: 'message_start',
@@ -211,6 +211,32 @@ it('accumulates message_start and message_delta counts on complete streams', asy
   assert.equal(records[0].cachedInputTokens, 4);
   assert.equal(records[0].tokensSource, 'provider');
   assert.ok(records[0].firstTokenMs !== undefined);
+});
+it('streams usage chunks whose sum equals the final cumulative counts', async (t) => {
+  const p = create();
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response(
+        'event: message_start\ndata: {"message":{"usage":{"input_tokens":17,"output_tokens":1,"cache_read_input_tokens":4}}}\n\n' +
+          delta +
+          'event: message_delta\ndata: {"usage":{"output_tokens":8}}\n\n' +
+          'event: message_delta\ndata: {"usage":{"output_tokens":12},"delta":{"stop_reason":"end_turn"}}\n\n',
+      ),
+  );
+  const sum = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  for await (const chunk of p.streamChat([])) {
+    if (!chunk.usage) continue;
+    sum.promptTokens += chunk.usage.promptTokens;
+    sum.completionTokens += chunk.usage.completionTokens;
+    sum.totalTokens += chunk.usage.totalTokens;
+  }
+  assert.deepEqual(sum, {
+    promptTokens: 21,
+    completionTokens: 12,
+    totalTokens: 33,
+  });
 });
 it('keeps only known token counts on early close after message_start', async (t) => {
   const records: Record[] = [];

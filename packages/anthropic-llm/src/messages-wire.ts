@@ -470,7 +470,14 @@ export class AnthropicStreamMapper {
     { index: number; input: Json; hasArguments: boolean }
   >();
 
-  constructor(private readonly options?: { deltaUsage?: boolean }) {}
+  /**
+   * @param _options kept for callers that still pass it: usage is always
+   * emitted as increases, the only form the agent can sum.
+   */
+  constructor(_options?: {
+    /** @deprecated Usage is always emitted as increases. */
+    deltaUsage?: boolean;
+  }) {}
 
   tokenFacts(): Partial<LlmRequestFacts> {
     return tokenFacts(this.usage);
@@ -506,30 +513,29 @@ export class AnthropicStreamMapper {
       this.usage = fallbackUsage
         ? withUsageFallback(merged, fallbackUsage)
         : merged;
-      if (this.options?.deltaUsage) {
-        // Bedrock reports cumulative counts. The agent sums usage chunks; an
-        // event that adds no token carries no usage, never an all-zero one.
-        const increase = {
-          input_tokens: tokenDelta(
-            this.usage.input_tokens,
-            previous.input_tokens,
-          ),
-          output_tokens: tokenDelta(
-            this.usage.output_tokens,
-            previous.output_tokens,
-          ),
-          cache_read_input_tokens: tokenDelta(
-            this.usage.cache_read_input_tokens,
-            previous.cache_read_input_tokens,
-          ),
-          cache_creation_input_tokens: tokenDelta(
-            this.usage.cache_creation_input_tokens,
-            previous.cache_creation_input_tokens,
-          ),
-        };
-        if (Object.values(increase).some((count) => (count ?? 0) > 0))
-          usage = normalizedUsage(increase);
-      }
+      // Anthropic reports cumulative counts. The agent sums usage chunks, so
+      // each event carries only its increase; an event that adds no token
+      // carries no usage, never an all-zero one.
+      const increase = {
+        input_tokens: tokenDelta(
+          this.usage.input_tokens,
+          previous.input_tokens,
+        ),
+        output_tokens: tokenDelta(
+          this.usage.output_tokens,
+          previous.output_tokens,
+        ),
+        cache_read_input_tokens: tokenDelta(
+          this.usage.cache_read_input_tokens,
+          previous.cache_read_input_tokens,
+        ),
+        cache_creation_input_tokens: tokenDelta(
+          this.usage.cache_creation_input_tokens,
+          previous.cache_creation_input_tokens,
+        ),
+      };
+      if (Object.values(increase).some((count) => (count ?? 0) > 0))
+        usage = normalizedUsage(increase);
     }
 
     const response = { content: '', raw, ...(usage ? { usage } : {}) };
@@ -580,26 +586,12 @@ export class AnthropicStreamMapper {
       };
     }
     if (eventType === 'message_delta') {
-      if (!this.options?.deltaUsage && raw.usage) {
-        const completionTokens = raw.usage.output_tokens ?? 0;
-        usage = {
-          promptTokens: 0,
-          completionTokens,
-          totalTokens: completionTokens,
-        };
-      }
       return {
         ...response,
         finishReason: normalizeStopReason(delta?.stop_reason),
         usage,
       };
     }
-    if (
-      !this.options?.deltaUsage &&
-      eventType === 'message_start' &&
-      raw.message?.usage
-    )
-      return { ...response, usage: normalizedUsage(raw.message.usage) };
     return response;
   }
 }

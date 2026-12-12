@@ -761,9 +761,7 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
         });
         const responsesMapper = new responses.OpenAIResponsesStreamMapper();
         let responsesFinished = false;
-        const anthropicMapper = new anthropic.AnthropicStreamMapper({
-          deltaUsage: true,
-        });
+        const anthropicMapper = new anthropic.AnthropicStreamMapper();
         for await (const event of readStream(response, family, signal)) {
           if (event.data === '[DONE]') break;
           if (family === 'anthropic') {
