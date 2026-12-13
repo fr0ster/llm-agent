@@ -761,6 +761,8 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
         });
         const responsesMapper = new responses.OpenAIResponsesStreamMapper();
         let responsesFinished = false;
+        // deltaUsage keeps increases with anthropic-llm releases before it
+        // became the only form; the peer range still allows them.
         const anthropicMapper = new anthropic.AnthropicStreamMapper({
           deltaUsage: true,
         });

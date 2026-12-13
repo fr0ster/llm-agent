@@ -39,7 +39,7 @@ test('direct Anthropic preserves max_tokens and its existing chat tool call shap
   });
 });
 
-test('direct Anthropic preserves the output_tokens reported in each usage chunk', async (t) => {
+test('direct Anthropic streams each cumulative usage report as its increase', async (t) => {
   const llm = new AnthropicProvider({
     model: 'test',
     maxTokens: 100,
@@ -76,7 +76,7 @@ test('direct Anthropic preserves the output_tokens reported in each usage chunk'
       content: '',
       finishReason: 'stop',
       raw: delta,
-      usage: { promptTokens: 0, completionTokens: 4, totalTokens: 4 },
+      usage: { promptTokens: 0, completionTokens: 3, totalTokens: 3 },
     },
   ]);
 });
