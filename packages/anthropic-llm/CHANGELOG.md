@@ -1,5 +1,12 @@
 # @mcp-abap-adt/anthropic-llm
 
+## 31.2.2
+
+### Patch Changes
+
+- cb2fef6: With `deltaUsage`, a stream event that adds no tokens no longer carries an all-zero usage chunk. Bedrock's final `message_stop` (invocation metrics already counted) and repeated cumulative counts used to emit `{ promptTokens: 0, completionTokens: 0, totalTokens: 0 }`; a consumer that kept the last usage chunk recorded zeros for the whole call. Summing consumers see the same totals.
+- 863ef52: The direct Anthropic stream now emits each usage report as its increase, like the Bedrock path. Anthropic's `message_delta` counts are cumulative, but the direct provider passed them on as they came, so the agent, which sums usage chunks, counted output twice (`message_start` output 1 plus `message_delta` output 8 gave 9 instead of 8). `AnthropicStreamMapper` always emits increases now; its `deltaUsage` option is deprecated and ignored.
+
 ## 31.2.1
 
 ### Patch Changes
