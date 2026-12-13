@@ -28,8 +28,8 @@
     "test": "node --import tsx/esm --test --test-reporter=spec 'src/**/*.test.ts'"
   },
   "dependencies": {
-    "@sap-ai-sdk/ai-api": "^2.18.0",
-    "@sap-ai-sdk/orchestration": "^2.18.0"
+    "@sap-ai-sdk/ai-api": "^2.19.2",
+    "@sap-ai-sdk/orchestration": "^2.19.2"
   },
   "devDependencies": {
     "@mcp-abap-adt/sap-aicore-auth": "^30.9.2"
