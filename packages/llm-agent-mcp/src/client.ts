@@ -15,6 +15,7 @@ import { contextExceededError } from '@mcp-abap-adt/llm-agent';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
 import { toMcpError } from './error-mapping.js';
 
 /**
@@ -60,6 +61,28 @@ export function resolveToolTimeout(
     config.timeout ??
     DEFAULT_MCP_REQUEST_TIMEOUT_MS
   );
+}
+
+/**
+ * The SDK request options of one tool call. The SDK sends a progress token,
+ * and so lets progress extend the timeout, only for a request with an
+ * onprogress handler; the handler is that switch, the progress itself is not
+ * shown anywhere.
+ */
+export function toolRequestOptions(
+  name: string,
+  config: Pick<MCPClientConfig, 'timeout' | 'toolTimeouts'>,
+  signal?: AbortSignal,
+): RequestOptions {
+  return {
+    // The caller's deadline reaches the request itself. Racing it outside
+    // would answer the caller and leave an ABAP write chain running with its
+    // lock still held.
+    ...(signal ? { signal } : {}),
+    timeout: resolveToolTimeout(name, config),
+    resetTimeoutOnProgress: true,
+    onprogress: () => {},
+  };
 }
 
 type McpToolDef = {
@@ -523,14 +546,7 @@ export class MCPClientWrapper {
         const response = await this.client?.callTool(
           { name: toolCall.name, arguments: toolCall.arguments },
           undefined,
-          {
-            // The caller's deadline reaches the request itself. Racing it
-            // outside would answer the caller and leave an ABAP write chain
-            // running with its lock still held.
-            ...(signal ? { signal } : {}),
-            timeout: resolveToolTimeout(toolCall.name, this.config),
-            resetTimeoutOnProgress: true,
-          },
+          toolRequestOptions(toolCall.name, this.config, signal),
         );
         if (!response) {
           throw new Error('MCP callTool returned no response');
