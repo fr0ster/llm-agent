@@ -16,6 +16,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { toMcpError } from './error-mapping.js';
 
 /**
@@ -243,6 +244,7 @@ export class MCPClientWrapper {
   private tools: McpToolDef[] = [];
   private detectedTransport: TransportType;
   private sessionId?: string;
+  private readonly toolsListListeners = new Set<() => void>();
 
   constructor(config: MCPClientConfig) {
     this.config = config;
@@ -295,6 +297,21 @@ export class MCPClientWrapper {
         '  - transport: "sse" or "stream-http" with url\n' +
         '  - url (will auto-detect transport)',
     );
+  }
+
+  /**
+   * Run `listener` whenever the server announces that its tool list changed
+   * (`notifications/tools/list_changed`). Returns an unsubscribe function.
+   */
+  onToolsListChanged(listener: () => void): () => void {
+    this.toolsListListeners.add(listener);
+    return () => this.toolsListListeners.delete(listener);
+  }
+
+  private watchToolsList(client: Client): void {
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      for (const listener of this.toolsListListeners) listener();
+    });
   }
 
   /**
@@ -361,6 +378,7 @@ export class MCPClientWrapper {
           capabilities: {},
         },
       );
+      this.watchToolsList(this.client);
 
       await this.client.connect(stdioTransport);
 
@@ -392,6 +410,7 @@ export class MCPClientWrapper {
           capabilities: {},
         },
       );
+      this.watchToolsList(this.client);
 
       await this.client.connect(httpTransport);
 

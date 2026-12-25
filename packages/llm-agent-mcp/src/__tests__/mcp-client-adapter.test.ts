@@ -13,7 +13,10 @@ function makeClient(overrides: {
   listTools?: () => Promise<unknown[]>;
   callTool?: (tc: ToolCall) => Promise<ToolResult>;
 }): MCPClientWrapper {
-  return overrides as unknown as MCPClientWrapper;
+  return {
+    onToolsListChanged: () => () => true,
+    ...overrides,
+  } as unknown as MCPClientWrapper;
 }
 
 const TOOLS_FIXTURE = [

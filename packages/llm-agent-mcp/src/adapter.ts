@@ -26,14 +26,24 @@ import { withAbort } from './with-abort.js';
 
 export class McpClientAdapter implements IMcpClient {
   private toolsCache: McpTool[] | undefined;
+  /** Bumped on every invalidation so a list fetched before it is not cached. */
+  private toolsGeneration = 0;
   private lastHealthy = true;
 
-  constructor(private readonly client: MCPClientWrapper) {}
+  constructor(private readonly client: MCPClientWrapper) {
+    client.onToolsListChanged(() => this.dropToolsCache());
+  }
+
+  private dropToolsCache(): void {
+    this.toolsCache = undefined;
+    this.toolsGeneration++;
+  }
 
   async listTools(options?: CallOptions): Promise<Result<McpTool[], McpError>> {
     if (this.toolsCache) {
       return { ok: true, value: this.toolsCache };
     }
+    const generation = this.toolsGeneration;
     try {
       const raw = await withAbort(
         this.client.listTools(),
@@ -47,7 +57,7 @@ export class McpClientAdapter implements IMcpClient {
         inputSchema: t.inputSchema ?? {},
       }));
 
-      this.toolsCache = tools;
+      if (generation === this.toolsGeneration) this.toolsCache = tools;
       return { ok: true, value: tools };
     } catch (err) {
       return { ok: false, error: contextExceededError(err) ?? toMcpError(err) };
@@ -64,7 +74,7 @@ export class McpClientAdapter implements IMcpClient {
       // Reconnect detection: unhealthy → healthy means the server restarted
       // and may expose a different tool catalog.
       if (!this.lastHealthy) {
-        this.toolsCache = undefined;
+        this.dropToolsCache();
       }
       this.lastHealthy = true;
       return { ok: true, value: true };
