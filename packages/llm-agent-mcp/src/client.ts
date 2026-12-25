@@ -319,6 +319,17 @@ export class MCPClientWrapper {
     return this.toolsListVersion;
   }
 
+  /**
+   * Store a fetched list with the version captured before its request. A
+   * response older than the stored list (a slow connect overtaken by a later
+   * listTools) is dropped, so the list and its version always belong together.
+   */
+  private storeTools(tools: McpToolDef[], version: number): void {
+    if (version < this.listedToolsVersion) return;
+    this.tools = tools;
+    this.listedToolsVersion = version;
+  }
+
   private watchToolsList(client: Client): void {
     client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
       this.toolsListVersion++;
@@ -344,9 +355,13 @@ export class MCPClientWrapper {
 
       // If tools registry is provided, use it directly
       if (this.config.listToolsHandler) {
-        this.tools = await this.config.listToolsHandler();
+        const version = this.toolsListVersion;
+        this.storeTools(await this.config.listToolsHandler(), version);
       } else if (this.config.toolsRegistry) {
-        this.tools = this.config.toolsRegistry.getAllTools();
+        this.storeTools(
+          this.config.toolsRegistry.getAllTools(),
+          this.toolsListVersion,
+        );
       } else {
         // Fallback: try to get from server instance if it has a method
         if (this.config.serverInstance?.server) {
@@ -395,8 +410,9 @@ export class MCPClientWrapper {
       await this.client.connect(stdioTransport);
 
       // List available tools
+      const version = this.toolsListVersion;
       const toolsResponse = await this.client.listTools();
-      this.tools = toolsResponse.tools || [];
+      this.storeTools(toolsResponse.tools || [], version);
     } else if (transport === 'sse' || transport === 'stream-http') {
       if (!this.config.url) {
         throw new Error('URL is required for HTTP transports');
@@ -432,8 +448,9 @@ export class MCPClientWrapper {
       }
 
       // List available tools
+      const version = this.toolsListVersion;
       const toolsResponse = await this.client.listTools();
-      this.tools = toolsResponse.tools || [];
+      this.storeTools(toolsResponse.tools || [], version);
     } else {
       throw new Error(`Unsupported transport type: ${transport}`);
     }
@@ -480,8 +497,7 @@ export class MCPClientWrapper {
       if (!response) {
         throw new Error('MCP listTools returned no response');
       }
-      this.tools = response.tools || [];
-      this.listedToolsVersion = version;
+      this.storeTools(response.tools || [], version);
       return this.tools;
     };
 

@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, it } from 'node:test';
+import { Server as LowLevelServer } from '@modelcontextprotocol/sdk/server/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { McpClientAdapter } from '../adapter.js';
 import { MCPClientWrapper } from '../client.js';
 
@@ -175,5 +177,80 @@ describe('McpClientAdapter tool cache', () => {
     wrapper.finish();
     for (let i = 0; i < 3; i++) await new McpClientAdapter(wrapper).listTools();
     assert.equal(subscriptions, 0);
+  });
+});
+
+describe('MCPClientWrapper stored tool list', () => {
+  it('a slow connect overtaken by a newer list does not replace it', async () => {
+    // The first tools/list (the one inside connect) waits until released and
+    // answers the old list; later ones answer the new list.
+    const server = new LowLevelServer(
+      { name: 'ordered', version: '1.0.0' },
+      { capabilities: { tools: { listChanged: true } } },
+    );
+    let first = true;
+    let releaseFirst: (() => void) | undefined;
+    let firstArrived: () => void = () => {};
+    const firstSeen = new Promise<void>((resolve) => {
+      firstArrived = resolve;
+    });
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      if (first) {
+        first = false;
+        firstArrived();
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        return { tools: [{ name: 'Old', inputSchema: { type: 'object' } }] };
+      }
+      return { tools: [{ name: 'New', inputSchema: { type: 'object' } }] };
+    });
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+    });
+    await server.connect(transport);
+    const http: Server = createServer((req, res) => {
+      void transport.handleRequest(req, res);
+    });
+    await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
+    const { port } = http.address() as AddressInfo;
+    const wrapper = new MCPClientWrapper({
+      transport: 'stream-http',
+      url: `http://127.0.0.1:${port}/mcp`,
+    });
+    try {
+      const connecting = wrapper.connect();
+      await firstSeen;
+      const announced = new Promise<void>((resolve) => {
+        const stop = wrapper.onToolsListChanged(() => {
+          stop();
+          resolve();
+        });
+      });
+      await server.sendToolListChanged();
+      await announced;
+      const newer = await wrapper.listToolsVersioned();
+      assert.deepEqual(
+        newer.tools.map((t) => t.name),
+        ['New'],
+      );
+      assert.equal(newer.version, 1);
+
+      releaseFirst?.();
+      await connecting;
+      await server.close();
+      http.closeAllConnections();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+
+      // Refresh and reconnect fail now; the fallback is the stored list.
+      const kept = await wrapper.listToolsVersioned();
+      assert.deepEqual(
+        kept.tools.map((t) => t.name),
+        ['New'],
+      );
+      assert.equal(kept.version, 1);
+    } finally {
+      await wrapper.disconnect();
+    }
   });
 });
