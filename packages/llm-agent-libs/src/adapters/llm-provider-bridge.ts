@@ -14,6 +14,7 @@ import type {
   LLMProvider,
   Message,
   ProviderOutput,
+  ProviderStop,
 } from '@mcp-abap-adt/llm-agent';
 
 import { parseToolArguments } from '../pipeline/handlers/tool-response-round.js';
@@ -87,6 +88,7 @@ export class LlmProviderBridge implements BaseAgentLlmBridge {
     >();
     let finishReason: 'stop' | 'tool_calls' | 'length' | 'error' = 'stop';
     let providerOutput: ProviderOutput | undefined;
+    let providerStop: ProviderStop | undefined;
 
     for await (const chunk of this.provider.streamChat(
       messages,
@@ -132,14 +134,17 @@ export class LlmProviderBridge implements BaseAgentLlmBridge {
       }
 
       // Track finish reason
-      if (chunk.finishReason) {
+      if (chunk.finishReason && finishReason !== 'error') {
         finishReason = normalizeFinishReason(chunk.finishReason);
+        if (finishReason === 'error') {
+          providerStop = chunk.providerStop ?? { reason: chunk.finishReason };
+        }
       }
       providerOutput = chunk.providerOutput ?? providerOutput;
     }
 
     // Emit accumulated tool calls
-    if (toolCallMap.size > 0) {
+    if (finishReason !== 'error' && toolCallMap.size > 0) {
       const toolCalls = [...toolCallMap.entries()]
         .sort(([a], [b]) => a - b)
         .map(([, tc]) => {
@@ -157,6 +162,7 @@ export class LlmProviderBridge implements BaseAgentLlmBridge {
     yield {
       type: 'done',
       finishReason,
+      ...(providerStop ? { providerStop } : {}),
       ...(providerOutput ? { providerOutput } : {}),
     };
   }

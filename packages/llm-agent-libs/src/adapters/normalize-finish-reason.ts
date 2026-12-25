@@ -1,4 +1,23 @@
-import type { LlmFinishReason } from '@mcp-abap-adt/llm-agent';
+import {
+  LlmError,
+  type LlmFinishReason,
+  type LlmUsage,
+  type ProviderStop,
+} from '@mcp-abap-adt/llm-agent';
+
+export function responseFinishError(
+  stop: ProviderStop = { reason: 'error' },
+  usage?: LlmUsage,
+): LlmError {
+  const category = stop.refusalCategory ? ` (${stop.refusalCategory})` : '';
+  const error = new LlmError(
+    `Model stopped with ${stop.reason}${category}. Response discarded.`,
+    'LLM_RESPONSE_ERROR',
+  );
+  error.providerStop = stop;
+  if (usage) error.usage = usage;
+  return error;
+}
 
 export function normalizeFinishReason(reason: string): LlmFinishReason {
   switch (reason) {
@@ -11,6 +30,8 @@ export function normalizeFinishReason(reason: string): LlmFinishReason {
     case 'length':
       return 'length';
     case 'error':
+    case 'refusal':
+    case 'schema_enforcement_failed':
       return 'error';
     default:
       return 'stop';

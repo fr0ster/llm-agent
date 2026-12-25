@@ -130,23 +130,17 @@ export class LlmClassifier implements ISubpromptClassifier {
       );
       const requestLogger = options?.requestLogger ?? this.requestLogger;
       if (requestLogger) {
+        const usage = llmResult.ok
+          ? llmResult.value.usage
+          : llmResult.error.usage;
         requestLogger.logLlmCall({
           callId: randomUUID(),
           component: 'classifier',
           model: this.llm.model ?? 'unknown',
-          ...addCacheTokenUsage(
-            undefined,
-            llmResult.ok ? llmResult.value.usage : undefined,
-          ),
-          promptTokens: llmResult.ok
-            ? (llmResult.value.usage?.promptTokens ?? 0)
-            : 0,
-          completionTokens: llmResult.ok
-            ? (llmResult.value.usage?.completionTokens ?? 0)
-            : 0,
-          totalTokens: llmResult.ok
-            ? (llmResult.value.usage?.totalTokens ?? 0)
-            : 0,
+          ...addCacheTokenUsage(undefined, usage),
+          promptTokens: usage?.promptTokens ?? 0,
+          completionTokens: usage?.completionTokens ?? 0,
+          totalTokens: usage?.totalTokens ?? 0,
           durationMs: Date.now() - chatStart,
           requestId: options?.trace?.traceId,
         });

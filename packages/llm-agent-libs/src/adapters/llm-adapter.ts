@@ -25,7 +25,10 @@ import {
 } from '@mcp-abap-adt/llm-agent';
 import { parseToolArguments } from '../pipeline/handlers/tool-response-round.js';
 import { withAbort } from '../utils/with-abort.js';
-import { normalizeFinishReason } from './normalize-finish-reason.js';
+import {
+  normalizeFinishReason,
+  responseFinishError,
+} from './normalize-finish-reason.js';
 
 export type { AgentCallOptions, BaseAgentLlmBridge };
 
@@ -70,6 +73,7 @@ type WireToolCall = {
 interface WireResponse {
   usage?: WireUsage;
   stop_reason?: string | null;
+  stop_details?: { category?: string | null } | null;
   content?: Array<{
     type: string;
     id: string;
@@ -128,7 +132,7 @@ function normalizeWireUsage(
 function parseProviderResponse(
   raw: Awaited<ReturnType<BaseAgentLlmBridge['callWithTools']>>,
   onDiagnostic?: ParseDiagnosticSink,
-): LlmResponse {
+): Result<LlmResponse, LlmError> {
   const providerRaw = raw.raw as WireResponse | undefined;
   const providerOutput = raw.providerOutput
     ? { providerOutput: raw.providerOutput }
@@ -142,8 +146,28 @@ function parseProviderResponse(
     usage = normalizeWireUsage(providerRaw.usage);
   }
 
-  // OpenAI / DeepSeek format
+  // Reject failed responses before reconstructing discarded tool calls.
   const choice = providerRaw?.choices?.[0];
+  const wireReason = providerRaw?.stop_reason ?? choice?.finish_reason;
+  const reason = raw.finishReason ?? wireReason;
+  const finishReason = reason ? normalizeFinishReason(reason) : undefined;
+  if (
+    finishReason === 'error' ||
+    (wireReason &&
+      wireReason !== reason &&
+      normalizeFinishReason(wireReason) === 'error')
+  ) {
+    const original = wireReason ?? reason ?? 'error';
+    const category =
+      original === 'refusal' && providerRaw?.stop_details?.category;
+    const stop = raw.providerStop ?? {
+      reason: original,
+      ...(category ? { refusalCategory: category } : {}),
+    };
+    return { ok: false, error: responseFinishError(stop, usage) };
+  }
+
+  // OpenAI / DeepSeek format
   if (raw.toolCalls || choice) {
     const calls =
       raw.toolCalls ??
@@ -174,23 +198,8 @@ function parseProviderResponse(
         ...(args === undefined ? { rawArguments } : {}),
       });
     }
-
-    return {
-      ...providerOutput,
-      content: raw.content,
-      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-      finishReason: normalizeFinishReason(
-        raw.finishReason ??
-          choice?.finish_reason ??
-          (toolCalls.length > 0 ? 'tool_calls' : 'stop'),
-      ),
-      usage,
-      raw: providerRaw,
-    };
-  }
-
-  // Anthropic format
-  if (Array.isArray(providerRaw?.content)) {
+  } else if (Array.isArray(providerRaw?.content)) {
+    // Anthropic format
     for (const block of providerRaw.content) {
       if (block.type === 'tool_use') {
         const rawArguments = JSON.stringify(block.input) ?? '';
@@ -203,25 +212,20 @@ function parseProviderResponse(
         });
       }
     }
-
-    return {
-      ...providerOutput,
-      content: raw.content,
-      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-      finishReason: normalizeFinishReason(
-        raw.finishReason ?? providerRaw.stop_reason ?? 'stop',
-      ),
-      usage,
-      raw: providerRaw,
-    };
   }
 
   return {
-    ...providerOutput,
-    content: raw.content,
-    finishReason: normalizeFinishReason(raw.finishReason ?? 'stop'),
-    ...(usage ? { usage } : {}),
-    ...(providerRaw ? { raw: providerRaw } : {}),
+    ok: true,
+    value: {
+      ...providerOutput,
+      content: raw.content,
+      finishReason:
+        finishReason ??
+        ((raw.toolCalls || choice) && toolCalls.length ? 'tool_calls' : 'stop'),
+      ...(toolCalls.length ? { toolCalls } : {}),
+      ...(usage ? { usage } : {}),
+      ...(providerRaw ? { raw: providerRaw } : {}),
+    },
   };
 }
 
@@ -271,6 +275,7 @@ function parseStreamChunk(
     return {
       content: '',
       finishReason: raw.finishReason,
+      ...(raw.providerStop ? { providerStop: raw.providerStop } : {}),
       ...(raw.providerOutput ? { providerOutput: raw.providerOutput } : {}),
     };
   }
@@ -283,6 +288,19 @@ function parseStreamChunk(
 
   // OpenAI / DeepSeek usage-only chunk (stream_options: include_usage)
   const choice = providerRaw.choices?.[0];
+  if (
+    choice?.finish_reason &&
+    normalizeFinishReason(choice.finish_reason) === 'error'
+  ) {
+    return {
+      content: '',
+      finishReason: 'error',
+      providerStop: { reason: choice.finish_reason },
+      ...(providerRaw.usage
+        ? { usage: normalizeWireUsage(providerRaw.usage) }
+        : {}),
+    };
+  }
   if (providerRaw.usage && !choice?.delta) {
     return {
       content: '',
@@ -490,7 +508,7 @@ export class LlmAdapter implements ILlm, IModelProvider {
         () => new LlmError('Aborted', 'ABORTED'),
       );
 
-      return { ok: true, value: parseProviderResponse(raw, onDiagnostic) };
+      return parseProviderResponse(raw, onDiagnostic);
     } catch (err) {
       if (err instanceof LlmError) return { ok: false, error: err };
       return { ok: false, error: asLlmError(err) };

@@ -40,6 +40,42 @@ const delta =
 const end =
   'event: message_delta\ndata: {"usage":{"output_tokens":9},"delta":{"stop_reason":"end_turn"}}\n\n';
 
+it('records rejected responses once with provider usage in both modes', async (t) => {
+  const records: Record[] = [];
+  const provider = create(recorder(records));
+  const stop = { stop_reason: 'refusal', stop_details: { category: 'safety' } };
+  t.mock.method(provider.client, 'post', async () => ({
+    data: {
+      content: [],
+      ...stop,
+      usage: { input_tokens: 17, output_tokens: 9 },
+    },
+  }));
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response(
+        start +
+          'event: message_delta\ndata: ' +
+          JSON.stringify({ delta: stop, usage: { output_tokens: 9 } }) +
+          '\n\n',
+      ),
+  );
+  const chat = await provider.chat([]);
+  assert.equal(chat.providerStop?.refusalCategory, 'safety');
+  const chunks = [];
+  for await (const chunk of provider.streamChat([])) chunks.push(chunk);
+  assert.deepEqual(chunks.at(-1)?.providerStop, chat.providerStop);
+  assert.equal(records.length, 2);
+  for (const record of records) {
+    assert.equal(record.outcome, 'error');
+    assert.equal(record.errorCode, 'LLM_RESPONSE_ERROR');
+    assert.equal(record.inputTokens, 17);
+    assert.equal(record.outputTokens, 9);
+  }
+});
+
 for (const type of ['message_delta', 'message_stop']) {
   it(`keeps positive cumulative counters when ${type} reports zero`, () => {
     const mapper = new AnthropicStreamMapper();

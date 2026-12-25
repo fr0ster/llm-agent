@@ -48,9 +48,8 @@ export class LoggingLlm implements ILlm {
       usageOp: { ...startOperation(options) },
     });
     const durationMs = Date.now() - start;
-    if (result.ok && result.value.usage) {
-      this.logUsage(result.value.usage, durationMs);
-    }
+    const usage = result.ok ? result.value.usage : result.error.usage;
+    if (usage) this.logUsage(usage, durationMs);
     return result;
   }
 

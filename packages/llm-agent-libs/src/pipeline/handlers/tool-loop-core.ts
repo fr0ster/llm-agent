@@ -19,6 +19,7 @@ import type {
 } from '@mcp-abap-adt/llm-agent';
 import {
   contextExceededError,
+  type LlmError,
   markExternalTraceUnavailable,
   OrchestratorError,
   recordToolInvocation,
@@ -26,6 +27,8 @@ import {
   type ToolTrust,
   toModelToolMessages,
 } from '@mcp-abap-adt/llm-agent';
+import { responseFinishError } from '../../adapters/normalize-finish-reason.js';
+import type { StreamAttemptUsage } from '../../logger/stream-attempt-usage.js';
 import type { IMetrics } from '../../metrics/types.js';
 import {
   type CallerResolution,
@@ -49,6 +52,23 @@ export type ParsedToolCall = {
   name: string;
   arguments: Record<string, unknown>;
 };
+
+/** A terminal error can arrive after buffered tool deltas, even on HTTP 200. */
+export function checkToolLoopResult(
+  result: Result<LlmStreamChunk, LlmError>,
+  attempt: StreamAttemptUsage,
+  model?: string,
+): Result<LlmStreamChunk, LlmError> {
+  if (!result.ok || result.value.finishReason !== 'error') return result;
+  attempt.add(result.value.usage, model, result.value.usageCalls);
+  return {
+    ok: false,
+    error: responseFinishError(
+      result.value.providerStop,
+      attempt.resolve(model).usage,
+    ),
+  };
+}
 
 /** Shared boundary: honor this run's finish before every LLM call. */
 export function readTaskFinish(

@@ -468,17 +468,19 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
     executableId?: string,
   ) {
     const azureOpenAI = executableId === 'azure-openai';
+    const isAnthropic = model.startsWith('anthropic--');
     const knobs = {
       temperature: options?.temperature ?? this.config.temperature,
       maxTokens: options?.maxTokens ?? this.config.maxTokens,
-      reasoningEffort: azureOpenAI
-        ? (options?.reasoningEffort ?? this.config.reasoningEffort)
-        : undefined,
+      reasoningEffort:
+        azureOpenAI || isAnthropic
+          ? (options?.reasoningEffort ?? this.config.reasoningEffort)
+          : undefined,
       promptCaching: options?.promptCaching ?? this.config.promptCaching,
       topP: options?.topP,
       stop: options?.stop,
     };
-    if (!model.startsWith('anthropic--')) {
+    if (!isAnthropic) {
       if (azureOpenAI && tools?.length) {
         const body = responses.requestBody(
           model,
@@ -509,7 +511,7 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
       };
     }
 
-    // Bedrock requires max_tokens. The Anthropic wire has no reasoningEffort-to-thinking mapping.
+    // Bedrock requires max_tokens and selects the model via the deployment URL.
     if (knobs.maxTokens === undefined) {
       throw new LlmError('SAP AI Core Anthropic requests require maxTokens');
     }
@@ -526,7 +528,7 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
           ? system.map((message) => message.content).join('\n\n')
           : undefined,
         tools,
-        { ...knobs, maxTokens: knobs.maxTokens },
+        { ...knobs, model, maxTokens: knobs.maxTokens },
         'bedrock',
       ),
     };
@@ -722,7 +724,13 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
             mapped = openai.chatResponse(wire, { normalizeToolCalls: true });
             facts = openai.tokenFacts(wire.usage);
           }
-          handle.end({ outcome: 'ok', ...facts });
+          handle.end({
+            ...facts,
+            outcome: mapped.finishReason === 'error' ? 'error' : 'ok',
+            ...(mapped.finishReason === 'error'
+              ? { errorCode: 'LLM_RESPONSE_ERROR' }
+              : {}),
+          });
           return mapped;
         },
         throttle,
@@ -752,6 +760,7 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
         handle,
       } = await this.withThrottleRetry(post, throttle, usage);
       let completed = false;
+      let responseFailed = false;
       let failure: Error | undefined;
       let facts: Partial<LlmRequestFacts> = {};
 
@@ -782,6 +791,7 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
             );
             facts = anthropicMapper.tokenFacts();
             if (mapped) {
+              responseFailed ||= mapped.finishReason === 'error';
               if (mapped.content || mapped.toolCalls?.length)
                 handle.firstToken();
               yield mapped;
@@ -836,13 +846,15 @@ export class SapAiCoreFoundationProvider extends BaseLLMProvider<SapAiCoreFounda
       } finally {
         handle.end({
           ...facts,
-          outcome: failure
-            ? signal?.aborted
-              ? 'aborted'
-              : 'error'
-            : completed
-              ? 'ok'
-              : 'aborted',
+          ...(responseFailed ? { errorCode: 'LLM_RESPONSE_ERROR' } : {}),
+          outcome:
+            failure || responseFailed
+              ? signal?.aborted
+                ? 'aborted'
+                : 'error'
+              : completed
+                ? 'ok'
+                : 'aborted',
           error: failure,
           closedEarly: !completed && !failure,
         });

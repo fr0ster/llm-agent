@@ -49,14 +49,15 @@ export class TranslateHandler implements IStageHandler {
         usage: ctx.options?.usage?.with({ role: 'translate' }),
       },
     );
+    const usage = res.ok ? res.value.usage : res.error.usage;
     ctx.requestLogger.logLlmCall({
       callId: randomUUID(),
       component: 'translate',
       model: llm.model ?? 'unknown',
-      ...addCacheTokenUsage(undefined, res.ok ? res.value.usage : undefined),
-      promptTokens: res.ok ? (res.value.usage?.promptTokens ?? 0) : 0,
-      completionTokens: res.ok ? (res.value.usage?.completionTokens ?? 0) : 0,
-      totalTokens: res.ok ? (res.value.usage?.totalTokens ?? 0) : 0,
+      ...addCacheTokenUsage(undefined, usage),
+      promptTokens: usage?.promptTokens ?? 0,
+      completionTokens: usage?.completionTokens ?? 0,
+      totalTokens: usage?.totalTokens ?? 0,
       durationMs: Date.now() - chatStart,
       requestId: ctx.options?.trace?.traceId,
     });

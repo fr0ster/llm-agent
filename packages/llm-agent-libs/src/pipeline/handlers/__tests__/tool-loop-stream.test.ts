@@ -1,4 +1,8 @@
-import { testCallOptions, testRequestAccess } from '../../../testing/index.js';
+import {
+  makeMcpClient,
+  testCallOptions,
+  testRequestAccess,
+} from '../../../testing/index.js';
 /**
  * Task 4 — Worker tool-loop emits deltas via `ctx.onPartial`.
  *
@@ -13,20 +17,15 @@ import type {
   CallOptions,
   ILlm,
   IMcpClient,
-  IRequestLogger,
-  LlmCallEntry,
-  LlmError,
   LlmResponse,
   LlmStreamChunk,
   LlmTool,
   Message,
   OnPartial,
-  RagQueryEntry,
-  RequestSummary,
   Result,
-  ToolCallEntry,
 } from '@mcp-abap-adt/llm-agent';
-import { McpError, NoopToolCache } from '@mcp-abap-adt/llm-agent';
+import { LlmError, McpError, NoopToolCache } from '@mcp-abap-adt/llm-agent';
+import { SessionRequestLogger } from '../../../logger/session-request-logger.js';
 import { PendingToolResultsRegistry } from '../../../policy/pending-tool-results-registry.js';
 import { ToolAvailabilityRegistry } from '../../../policy/tool-availability-registry.js';
 import type { ISpan } from '../../../tracer/types.js';
@@ -36,26 +35,6 @@ import { ToolLoopHandler } from '../tool-loop.js';
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
-
-class NoopLogger implements IRequestLogger {
-  logLlmCall(_e: LlmCallEntry): void {}
-  logRagQuery(_e: RagQueryEntry): void {}
-  logToolCall(_e: ToolCallEntry): void {}
-  startRequest(): void {}
-  endRequest(): void {}
-  dropRequest(): void {}
-  getSummary(): RequestSummary {
-    return {
-      byModel: {},
-      byComponent: {},
-      byCategory: {},
-      ragQueries: 0,
-      toolCalls: 0,
-      totalDurationMs: 0,
-    };
-  }
-  reset(): void {}
-}
 
 function makeSpan(): ISpan {
   return {
@@ -97,7 +76,6 @@ function makeCtx(
     } as PipelineContext['config'],
     options: testCallOptions({
       sessionId: 's-stream',
-      ...testCallOptions({} as CallOptions),
     }),
     sessionId: 's-stream',
     mcpClients: [],
@@ -115,7 +93,7 @@ function makeCtx(
     timing: [],
     pendingToolResults: new PendingToolResultsRegistry(),
     toolAvailabilityRegistry: new ToolAvailabilityRegistry(),
-    requestLogger: new NoopLogger(),
+    requestLogger: new SessionRequestLogger(),
     metrics: {
       llmCallCount: { add() {} },
       llmCallLatency: { record() {} },
@@ -154,6 +132,52 @@ function makeCtx(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test('error finish discards earlier tool deltas and retains final usage', async () => {
+  const ctx = makeCtx(async function* () {
+    yield {
+      ok: true,
+      value: {
+        content: '',
+        toolCalls: [{ index: 0, id: 'tc', name: 'Read', arguments: '{}' }],
+      },
+    };
+    yield {
+      ok: true,
+      value: {
+        content: '',
+        finishReason: 'error',
+        providerStop: { reason: 'schema_enforcement_failed' },
+        usage: {
+          promptTokens: 2,
+          completionTokens: 4,
+          totalTokens: 6,
+          reasoningTokens: 3,
+        },
+      },
+    };
+  });
+  const client = makeMcpClient([
+    { name: 'Read', description: 'Read', inputSchema: {} },
+  ]);
+  ctx.toolClientMap.set('Read', client);
+  const errors: Error[] = [];
+  ctx.yield = (result) => {
+    if (!result.ok) errors.push(result.error);
+  };
+  assert.equal(await new ToolLoopHandler().execute(ctx, {}, makeSpan()), false);
+  assert.equal(client.callCount, 0);
+  assert.ok(ctx.error instanceof LlmError);
+  assert.equal(ctx.error.code, 'LLM_RESPONSE_ERROR');
+  assert.match(ctx.error.message, /schema_enforcement_failed/);
+  assert.equal(ctx.error.usageCalls?.[0].reasoningTokens, 3);
+  const totals = ctx.requestLogger.getSummary().totals;
+  assert.equal(totals.requests, 1);
+  assert.equal(totals.totalTokens, 6);
+  assert.equal(totals.reasoningTokens, 3);
+  assert.deepEqual(errors, [ctx.error]);
+  assert.equal(ctx.assistantText, undefined);
+});
 
 test('tool-loop emits content deltas via ctx.onPartial when present', async () => {
   async function* multiChunkStream(): AsyncIterable<
@@ -287,7 +311,6 @@ function makeSlowInternalToolCtx(opts: {
     } as PipelineContext['config'],
     options: testCallOptions({
       sessionId: 's-slow-internal',
-      ...testCallOptions({} as CallOptions),
     }),
     sessionId: 's-slow-internal',
     mcpClients: [client],
@@ -305,7 +328,7 @@ function makeSlowInternalToolCtx(opts: {
     timing: [],
     pendingToolResults: new PendingToolResultsRegistry(),
     toolAvailabilityRegistry: new ToolAvailabilityRegistry(),
-    requestLogger: new NoopLogger(),
+    requestLogger: new SessionRequestLogger(),
     metrics: {
       llmCallCount: { add() {} },
       llmCallLatency: { record() {} },
