@@ -245,6 +245,7 @@ export class MCPClientWrapper {
   private detectedTransport: TransportType;
   private sessionId?: string;
   private readonly toolsListListeners = new Set<() => void>();
+  private toolsListVersion = 0;
 
   constructor(config: MCPClientConfig) {
     this.config = config;
@@ -308,8 +309,17 @@ export class MCPClientWrapper {
     return () => this.toolsListListeners.delete(listener);
   }
 
+  /**
+   * Count of tool-list changes the server has announced. A cache of the list
+   * is current only while this value is the one it was fetched under.
+   */
+  getToolsListVersion(): number {
+    return this.toolsListVersion;
+  }
+
   private watchToolsList(client: Client): void {
     client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      this.toolsListVersion++;
       for (const listener of this.toolsListListeners) listener();
     });
   }

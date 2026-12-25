@@ -73,9 +73,10 @@ describe('tools/list_changed', () => {
 describe('McpClientAdapter tool cache', () => {
   /** Holds one listTools call open until released; announces changes on demand. */
   class ChangingWrapper extends MCPClientWrapper {
-    private readonly listeners = new Set<() => void>();
+    private version = 0;
     private current = [{ name: 'Old' }];
     private release: (() => void) | undefined;
+    private released = false;
     readonly started: Promise<void>;
     private markStarted: () => void = () => {};
 
@@ -86,14 +87,13 @@ describe('McpClientAdapter tool cache', () => {
       });
     }
 
-    override onToolsListChanged(listener: () => void): () => void {
-      this.listeners.add(listener);
-      return () => this.listeners.delete(listener);
+    override getToolsListVersion(): number {
+      return this.version;
     }
 
     override async listTools() {
       const seen = this.current;
-      if (this.release === undefined) {
+      if (this.release === undefined && !this.released) {
         const held = new Promise<void>((resolve) => {
           this.release = resolve;
         });
@@ -105,10 +105,12 @@ describe('McpClientAdapter tool cache', () => {
 
     change(next: Array<{ name: string }>): void {
       this.current = next;
-      for (const listener of this.listeners) listener();
+      this.version++;
     }
 
+    /** Releases the held call, or makes the first call not hold at all. */
     finish(): void {
+      this.released = true;
       this.release?.();
     }
   }
@@ -122,5 +124,19 @@ describe('McpClientAdapter tool cache', () => {
     wrapper.finish();
     assert.deepEqual(names(await inFlight), ['Old']);
     assert.deepEqual(names(await adapter.listTools()), ['New']);
+  });
+
+  it('registers nothing on the wrapper, so dropped adapters stay collectable', async () => {
+    let subscriptions = 0;
+    class CountingWrapper extends ChangingWrapper {
+      override onToolsListChanged(listener: () => void): () => void {
+        subscriptions++;
+        return super.onToolsListChanged(listener);
+      }
+    }
+    const wrapper = new CountingWrapper();
+    wrapper.finish();
+    for (let i = 0; i < 3; i++) await new McpClientAdapter(wrapper).listTools();
+    assert.equal(subscriptions, 0);
   });
 });

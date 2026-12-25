@@ -25,25 +25,19 @@ import { withAbort } from './with-abort.js';
 // ---------------------------------------------------------------------------
 
 export class McpClientAdapter implements IMcpClient {
-  private toolsCache: McpTool[] | undefined;
-  /** Bumped on every invalidation so a list fetched before it is not cached. */
-  private toolsGeneration = 0;
+  /** The list and the wrapper's tool-list version it was fetched under. */
+  private toolsCache: { tools: McpTool[]; version: number } | undefined;
   private lastHealthy = true;
 
-  constructor(private readonly client: MCPClientWrapper) {
-    client.onToolsListChanged(() => this.dropToolsCache());
-  }
-
-  private dropToolsCache(): void {
-    this.toolsCache = undefined;
-    this.toolsGeneration++;
-  }
+  constructor(private readonly client: MCPClientWrapper) {}
 
   async listTools(options?: CallOptions): Promise<Result<McpTool[], McpError>> {
-    if (this.toolsCache) {
-      return { ok: true, value: this.toolsCache };
+    // The server announces changes with notifications/tools/list_changed; the
+    // wrapper counts them, so no subscription keeps this adapter alive.
+    const version = this.client.getToolsListVersion();
+    if (this.toolsCache?.version === version) {
+      return { ok: true, value: this.toolsCache.tools };
     }
-    const generation = this.toolsGeneration;
     try {
       const raw = await withAbort(
         this.client.listTools(),
@@ -57,7 +51,9 @@ export class McpClientAdapter implements IMcpClient {
         inputSchema: t.inputSchema ?? {},
       }));
 
-      if (generation === this.toolsGeneration) this.toolsCache = tools;
+      // A change announced during the fetch leaves a stale version, so the
+      // next call fetches again.
+      this.toolsCache = { tools, version };
       return { ok: true, value: tools };
     } catch (err) {
       return { ok: false, error: contextExceededError(err) ?? toMcpError(err) };
@@ -74,7 +70,7 @@ export class McpClientAdapter implements IMcpClient {
       // Reconnect detection: unhealthy → healthy means the server restarted
       // and may expose a different tool catalog.
       if (!this.lastHealthy) {
-        this.dropToolsCache();
+        this.toolsCache = undefined;
       }
       this.lastHealthy = true;
       return { ok: true, value: true };

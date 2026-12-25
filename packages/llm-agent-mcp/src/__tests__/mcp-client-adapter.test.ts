@@ -14,7 +14,7 @@ function makeClient(overrides: {
   callTool?: (tc: ToolCall) => Promise<ToolResult>;
 }): MCPClientWrapper {
   return {
-    onToolsListChanged: () => () => true,
+    getToolsListVersion: () => 0,
     ...overrides,
   } as unknown as MCPClientWrapper;
 }
