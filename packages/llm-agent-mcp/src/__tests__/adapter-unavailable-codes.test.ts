@@ -5,10 +5,14 @@ import { McpClientAdapter } from '../adapter.js';
 
 function adapterThatThrows(err: unknown): McpClientAdapter {
   const stub = {
+    getToolsListVersion: () => 0,
     callTool: async () => {
       throw err;
     },
     listTools: async () => {
+      throw err;
+    },
+    listToolsVersioned: async () => {
       throw err;
     },
     ping: async () => {
@@ -36,6 +40,7 @@ test('callTool that RETURNS { error: "Not connected" } → ok:false (not isError
   // The real wrapper returns { result:null, error } after a failed reconnect; the
   // adapter must escalate a CONNECTION-LOSS signature even on the returned path.
   const stub = {
+    getToolsListVersion: () => 0,
     callTool: async () => ({
       toolCallId: '1',
       name: 'GetTable',
@@ -60,6 +65,7 @@ const RETURNED_DOMAIN_ERRORS = [
 for (const err of RETURNED_DOMAIN_ERRORS) {
   test(`callTool RETURNS domain error "${err.slice(0, 24)}…" → ok:true/isError`, async () => {
     const stub = {
+      getToolsListVersion: () => 0,
       callTool: async () => ({
         toolCallId: '1',
         name: 'X',

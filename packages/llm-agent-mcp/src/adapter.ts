@@ -25,18 +25,21 @@ import { withAbort } from './with-abort.js';
 // ---------------------------------------------------------------------------
 
 export class McpClientAdapter implements IMcpClient {
-  private toolsCache: McpTool[] | undefined;
+  /** The list and the wrapper's tool-list version it was fetched under. */
+  private toolsCache: { tools: McpTool[]; version: number } | undefined;
   private lastHealthy = true;
 
   constructor(private readonly client: MCPClientWrapper) {}
 
   async listTools(options?: CallOptions): Promise<Result<McpTool[], McpError>> {
-    if (this.toolsCache) {
-      return { ok: true, value: this.toolsCache };
+    // The server announces changes with notifications/tools/list_changed; the
+    // wrapper counts them, so no subscription keeps this adapter alive.
+    if (this.toolsCache?.version === this.client.getToolsListVersion()) {
+      return { ok: true, value: this.toolsCache.tools };
     }
     try {
-      const raw = await withAbort(
-        this.client.listTools(),
+      const { tools: raw, version: listed } = await withAbort(
+        this.client.listToolsVersioned(),
         options?.signal,
         () => new McpError('Aborted', 'ABORTED'),
       );
@@ -47,7 +50,10 @@ export class McpClientAdapter implements IMcpClient {
         inputSchema: t.inputSchema ?? {},
       }));
 
-      this.toolsCache = tools;
+      // Keyed by the version the wrapper fetched the list under: a change
+      // announced during the fetch, or a list kept from before a failed
+      // refresh, leaves the cache stale and the next call fetches again.
+      this.toolsCache = { tools, version: listed };
       return { ok: true, value: tools };
     } catch (err) {
       return { ok: false, error: contextExceededError(err) ?? toMcpError(err) };

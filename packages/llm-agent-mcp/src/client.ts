@@ -16,6 +16,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { toMcpError } from './error-mapping.js';
 
 /**
@@ -243,6 +244,10 @@ export class MCPClientWrapper {
   private tools: McpToolDef[] = [];
   private detectedTransport: TransportType;
   private sessionId?: string;
+  private readonly toolsListListeners = new Set<() => void>();
+  private toolsListVersion = 0;
+  /** The `toolsListVersion` under which `tools` was last fetched. */
+  private listedToolsVersion = 0;
 
   constructor(config: MCPClientConfig) {
     this.config = config;
@@ -298,6 +303,41 @@ export class MCPClientWrapper {
   }
 
   /**
+   * Run `listener` whenever the server announces that its tool list changed
+   * (`notifications/tools/list_changed`). Returns an unsubscribe function.
+   */
+  onToolsListChanged(listener: () => void): () => void {
+    this.toolsListListeners.add(listener);
+    return () => this.toolsListListeners.delete(listener);
+  }
+
+  /**
+   * Count of tool-list changes the server has announced. A cache of the list
+   * is current only while this value is the one it was fetched under.
+   */
+  getToolsListVersion(): number {
+    return this.toolsListVersion;
+  }
+
+  /**
+   * Store a fetched list with the version captured before its request. A
+   * response older than the stored list (a slow connect overtaken by a later
+   * listTools) is dropped, so the list and its version always belong together.
+   */
+  private storeTools(tools: McpToolDef[], version: number): void {
+    if (version < this.listedToolsVersion) return;
+    this.tools = tools;
+    this.listedToolsVersion = version;
+  }
+
+  private watchToolsList(client: Client): void {
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      this.toolsListVersion++;
+      for (const listener of this.toolsListListeners) listener();
+    });
+  }
+
+  /**
    * Initialize MCP client connection
    */
   async connect(): Promise<void> {
@@ -315,9 +355,13 @@ export class MCPClientWrapper {
 
       // If tools registry is provided, use it directly
       if (this.config.listToolsHandler) {
-        this.tools = await this.config.listToolsHandler();
+        const version = this.toolsListVersion;
+        this.storeTools(await this.config.listToolsHandler(), version);
       } else if (this.config.toolsRegistry) {
-        this.tools = this.config.toolsRegistry.getAllTools();
+        this.storeTools(
+          this.config.toolsRegistry.getAllTools(),
+          this.toolsListVersion,
+        );
       } else {
         // Fallback: try to get from server instance if it has a method
         if (this.config.serverInstance?.server) {
@@ -361,12 +405,14 @@ export class MCPClientWrapper {
           capabilities: {},
         },
       );
+      this.watchToolsList(this.client);
 
       await this.client.connect(stdioTransport);
 
       // List available tools
+      const version = this.toolsListVersion;
       const toolsResponse = await this.client.listTools();
-      this.tools = toolsResponse.tools || [];
+      this.storeTools(toolsResponse.tools || [], version);
     } else if (transport === 'sse' || transport === 'stream-http') {
       if (!this.config.url) {
         throw new Error('URL is required for HTTP transports');
@@ -392,6 +438,7 @@ export class MCPClientWrapper {
           capabilities: {},
         },
       );
+      this.watchToolsList(this.client);
 
       await this.client.connect(httpTransport);
 
@@ -401,8 +448,9 @@ export class MCPClientWrapper {
       }
 
       // List available tools
+      const version = this.toolsListVersion;
       const toolsResponse = await this.client.listTools();
-      this.tools = toolsResponse.tools || [];
+      this.storeTools(toolsResponse.tools || [], version);
     } else {
       throw new Error(`Unsupported transport type: ${transport}`);
     }
@@ -444,11 +492,12 @@ export class MCPClientWrapper {
       if (!this.client) {
         await this.connect();
       }
+      const version = this.toolsListVersion;
       const response = await this.client?.listTools();
       if (!response) {
         throw new Error('MCP listTools returned no response');
       }
-      this.tools = response.tools || [];
+      this.storeTools(response.tools || [], version);
       return this.tools;
     };
 
@@ -472,6 +521,23 @@ export class MCPClientWrapper {
         return this.tools; // Return cached tools if reconnect fails
       }
     }
+  }
+
+  /**
+   * The tool list with the `getToolsListVersion()` it was fetched under. A
+   * list kept from before a failed refresh carries its own older version, and
+   * a list this wrapper did not store (one replaced meanwhile) carries -1, so
+   * a cache keyed by the version never takes either for the current one.
+   */
+  async listToolsVersioned(): Promise<{
+    tools: McpToolDef[];
+    version: number;
+  }> {
+    const tools = await this.listTools();
+    return {
+      tools,
+      version: tools === this.tools ? this.listedToolsVersion : -1,
+    };
   }
 
   /**
