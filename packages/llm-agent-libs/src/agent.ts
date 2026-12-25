@@ -111,6 +111,7 @@ import { ToolLoopControlHistory } from './pipeline/context/tool-loop-control-his
 import { normalizeHeartbeatMs } from './pipeline/handlers/normalize-heartbeat-ms.js';
 import { runPassThrough } from './pipeline/handlers/pass-through.js';
 import {
+  checkToolLoopResult,
   classifyToolCalls,
   executeToolBatchWithHeartbeat,
   filterAvailableTools,
@@ -1518,10 +1519,12 @@ export class SmartAgent {
       };
       // Track which streaming indices belong to external tools so that
       // argument-only continuation deltas (no name field) are forwarded too.
-      for await (const chunkResult of recordThrownLlmUsage(
-        stream,
-        logAttempt,
-      )) {
+      for await (const result of recordThrownLlmUsage(stream, logAttempt)) {
+        const chunkResult = checkToolLoopResult(
+          result,
+          attemptUsage,
+          this._mainLlm.model,
+        );
         if (!chunkResult.ok) {
           const failure: typeof chunkResult.error & LlmUsageAttribution =
             chunkResult.error;

@@ -8,8 +8,12 @@ import type {
   PlanStep,
   StepResult,
 } from '@mcp-abap-adt/llm-agent';
-import { addCacheTokenUsage, terminalRunError } from '@mcp-abap-adt/llm-agent';
+import { addTokenUsage, terminalRunError } from '@mcp-abap-adt/llm-agent';
 import { normalizeLoopLimit } from '../../config/normalize-max-iterations.js';
+import {
+  errorUsage,
+  withUsageAttribution,
+} from '../../logger/llm-call-usage.js';
 import { ToolResponseRound } from '../../pipeline/handlers/tool-response-round.js';
 import { llmOutputTruncation } from '../llm-output-truncation.js';
 import { composeTask } from './compose-task.js';
@@ -106,11 +110,13 @@ export class SelfDispatch implements IDispatchStrategy {
       };
     } catch (err) {
       const terminalError = terminalRunError(err);
+      const { usage } = errorUsage(err);
       return {
         stepId: step.id,
         output: '',
         durationMs: Date.now() - started,
         ok: false,
+        ...(usage ? { usage } : {}),
         error: err instanceof Error ? err.message : String(err),
         ...(terminalError ? { terminalError } : {}),
       };
@@ -155,16 +161,15 @@ export class SelfDispatch implements IDispatchStrategy {
       { role: 'user', content: userMsg },
     ];
     let usage: LlmUsage | undefined;
-    const add = (u?: LlmUsage) => {
-      if (!u) return;
-      usage = usage
-        ? {
-            ...addCacheTokenUsage(usage, u),
-            promptTokens: usage.promptTokens + u.promptTokens,
-            completionTokens: usage.completionTokens + u.completionTokens,
-            totalTokens: usage.totalTokens + u.totalTokens,
-          }
-        : { ...u };
+    const account = (result: Awaited<ReturnType<ILlm['chat']>>) => {
+      if (!result.ok) {
+        const total = addTokenUsage(usage, result.error.usage);
+        throw total
+          ? withUsageAttribution(result.error, { usage: total })
+          : result.error;
+      }
+      usage = addTokenUsage(usage, result.value.usage);
+      return result.value;
     };
 
     for (
@@ -178,9 +183,8 @@ export class SelfDispatch implements IDispatchStrategy {
         sessionId: ctx.sessionId,
         caller: ctx.caller,
       });
-      if (!res.ok) throw res.error;
-      add(res.value.usage);
-      const terminalError = llmOutputTruncation(res.value.finishReason);
+      const response = account(res);
+      const terminalError = llmOutputTruncation(response.finishReason);
       if (terminalError)
         return {
           content: '',
@@ -190,12 +194,12 @@ export class SelfDispatch implements IDispatchStrategy {
           maxToolCalls,
         };
       const modelCalls =
-        res.value.finishReason === 'tool_calls'
-          ? (res.value.toolCalls ?? [])
+        response.finishReason === 'tool_calls'
+          ? (response.toolCalls ?? [])
           : [];
       if (modelCalls.length === 0) {
         return {
-          content: res.value.content,
+          content: response.content,
           usage,
           toolCallCount,
           maxToolCalls,
@@ -203,14 +207,14 @@ export class SelfDispatch implements IDispatchStrategy {
       }
 
       const round = new ToolResponseRound(
-        res.value.content,
+        response.content,
         modelCalls.map((call) => ({
           ...call,
           arguments: call.rawArguments ?? JSON.stringify(call.arguments),
         })),
         undefined,
         undefined,
-        res.value.providerOutput,
+        response.providerOutput,
       );
       const toolCalls = round.executableCalls();
       for (const tc of toolCalls) {
@@ -248,11 +252,10 @@ export class SelfDispatch implements IDispatchStrategy {
       sessionId: ctx.sessionId,
       caller: ctx.caller,
     });
-    if (!final.ok) throw final.error;
-    add(final.value.usage);
-    const terminalError = llmOutputTruncation(final.value.finishReason);
+    const response = account(final);
+    const terminalError = llmOutputTruncation(response.finishReason);
     return {
-      content: terminalError ? '' : final.value.content,
+      content: terminalError ? '' : response.content,
       usage,
       budgetExhausted: exhausted() || undefined,
       toolCallCount,

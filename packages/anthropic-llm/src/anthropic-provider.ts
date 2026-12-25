@@ -36,6 +36,7 @@ import {
   tokenFacts,
   type WireMessage,
 } from './messages-wire.js';
+import { resolveModelOptions } from './model-capabilities.js';
 
 export interface AnthropicConfig extends LLMProviderConfig {
   /**
@@ -52,6 +53,8 @@ export interface AnthropicConfig extends LLMProviderConfig {
   credential: IApiKeyCredential;
   model?: string;
   temperature?: number;
+  /** Default effort for models that support output_config.effort. */
+  reasoningEffort?: LLMCallOptions['reasoningEffort'];
   /** Automatic prompt caching: enabled by default; false omits the directive. */
   promptCaching?: LLMCallOptions['promptCaching'];
   maxTokens?: number;
@@ -192,6 +195,9 @@ export class AnthropicProvider extends BaseLLMProvider<AnthropicConfig> {
     const cached = this.modelMaxTokens.get(key);
     if (cached !== undefined) return { maxTokens: cached, auth };
 
+    // Validate before the first network request, even when discovery is needed.
+    const effort = options?.reasoningEffort ?? this.config.reasoningEffort;
+    if (effort !== undefined) resolveModelOptions(model, effort);
     let lookup = this.modelLookups.get(key);
     if (!lookup) {
       const controller = new AbortController();
@@ -254,8 +260,15 @@ export class AnthropicProvider extends BaseLLMProvider<AnthropicConfig> {
           );
           const result = chatResponse(response.data);
           handle.end({
-            outcome: response.data.error ? 'error' : 'ok',
-            errorCode: response.data.error?.type,
+            outcome:
+              response.data.error || result.finishReason === 'error'
+                ? 'error'
+                : 'ok',
+            errorCode:
+              response.data.error?.type ??
+              (result.finishReason === 'error'
+                ? 'LLM_RESPONSE_ERROR'
+                : undefined),
             ...tokenFacts(response.data.usage),
           });
           return result;
@@ -291,6 +304,11 @@ export class AnthropicProvider extends BaseLLMProvider<AnthropicConfig> {
 
       return response;
     } catch (error) {
+      if (
+        error instanceof LlmError &&
+        error.code === 'INVALID_REASONING_EFFORT'
+      )
+        throw error;
       const transport = axios.isAxiosError<AnthropicErrorResponse>(error)
         ? error
         : undefined;
@@ -416,6 +434,7 @@ export class AnthropicProvider extends BaseLLMProvider<AnthropicConfig> {
     let completed = false;
     let streamError: Error | string | undefined;
     const mapper = new AnthropicStreamMapper();
+    let responseFailed = false;
 
     try {
       while (true) {
@@ -463,7 +482,10 @@ export class AnthropicProvider extends BaseLLMProvider<AnthropicConfig> {
             )
               handle.firstToken();
             const mapped = mapper.map(parsed, eventType);
-            if (mapped) yield mapped;
+            if (mapped) {
+              responseFailed ||= mapped.finishReason === 'error';
+              yield mapped;
+            }
           } catch (e) {
             if (
               (e instanceof LlmError && e.code === MODEL_CONTEXT_EXCEEDED) ||
@@ -487,14 +509,17 @@ export class AnthropicProvider extends BaseLLMProvider<AnthropicConfig> {
       throw error;
     } finally {
       handle.end({
-        outcome: streamError
-          ? options?.signal?.aborted ||
-            (streamError instanceof Error && streamError.name === 'AbortError')
-            ? 'aborted'
-            : 'error'
-          : completed
-            ? 'ok'
-            : 'aborted',
+        ...(responseFailed ? { errorCode: 'LLM_RESPONSE_ERROR' } : {}),
+        outcome:
+          streamError || responseFailed
+            ? options?.signal?.aborted ||
+              (streamError instanceof Error &&
+                streamError.name === 'AbortError')
+              ? 'aborted'
+              : 'error'
+            : completed
+              ? 'ok'
+              : 'aborted',
         error: options?.apiKey === undefined ? streamError : undefined,
         closedEarly: !completed && !streamError,
         ...mapper.tokenFacts(),
@@ -557,8 +582,11 @@ export class AnthropicProvider extends BaseLLMProvider<AnthropicConfig> {
       tools,
       {
         ...options,
+        model: options?.model ?? this.model,
         maxTokens,
         temperature: options?.temperature ?? this.config.temperature,
+        reasoningEffort:
+          options?.reasoningEffort ?? this.config.reasoningEffort,
         promptCaching: options?.promptCaching ?? this.config.promptCaching,
       },
       'anthropic',

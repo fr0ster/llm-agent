@@ -301,6 +301,13 @@ export class CyclicReActExecutor implements IExecutor {
         component,
         durationMs: 0,
       });
+      const delta = res.ok ? res.value.usage : res.error.usage;
+      if (delta) {
+        usage = add(usage, delta);
+        lastPromptTokens = delta.promptTokens;
+        budget.tokens.spend(delta);
+        onProgress?.({ kind: 'tokens-used', source: ref, component, delta });
+      }
       if (!res.ok) {
         const terminal = terminalRunError(res.error);
         if (terminal) throw terminal;
@@ -311,18 +318,6 @@ export class CyclicReActExecutor implements IExecutor {
         };
       }
       const v = res.value;
-      usage = add(usage, v.usage);
-      if (v.usage) lastPromptTokens = v.usage.promptTokens;
-      if (v.usage) {
-        budget.tokens.spend(v.usage); // decrement the shared ledger immediately
-        onProgress?.({
-          kind: 'tokens-used',
-          source: ref,
-          component,
-          delta: v.usage,
-        });
-      }
-
       const truncation = llmOutputTruncation(v.finishReason);
       if (truncation) throw Object.assign(truncation, { usage });
       const modelCalls =

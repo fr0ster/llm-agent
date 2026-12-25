@@ -89,10 +89,17 @@ export interface AgentResponse {
   error?: string;
 }
 
+/** Original provider diagnostics for a normalized error finish. */
+export interface ProviderStop {
+  reason: string;
+  refusalCategory?: string;
+}
+
 export interface LLMResponse {
   content: string;
   raw?: unknown;
   providerOutput?: ProviderOutput;
+  providerStop?: ProviderStop;
   finishReason?: string;
   /**
    * Streaming tool-call deltas emitted by the underlying provider, normalized
@@ -194,5 +201,6 @@ export type AgentStreamChunk =
   | {
       type: 'done';
       finishReason: 'stop' | 'tool_calls' | 'length' | 'error';
+      providerStop?: ProviderStop;
       providerOutput?: ProviderOutput;
     };

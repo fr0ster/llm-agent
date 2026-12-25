@@ -73,6 +73,7 @@ import {
 import type { IStageHandler } from '../stage-handler.js';
 import { normalizeHeartbeatMs } from './normalize-heartbeat-ms.js';
 import {
+  checkToolLoopResult,
   classifyToolCalls,
   executeToolBatchWithHeartbeat,
   filterAvailableTools,
@@ -665,10 +666,12 @@ export class ToolLoopHandler implements IStageHandler {
         return calls;
       };
       let chunksSeen = 0;
-      for await (const chunkResult of recordThrownLlmUsage(
-        llmStream,
-        logAttempt,
-      )) {
+      for await (const result of recordThrownLlmUsage(llmStream, logAttempt)) {
+        const chunkResult = checkToolLoopResult(
+          result,
+          attemptUsage,
+          ctx.mainLlm.model,
+        );
         if (!chunkResult.ok) {
           const failure: typeof chunkResult.error & LlmUsageAttribution =
             chunkResult.error;

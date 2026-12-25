@@ -888,6 +888,131 @@ test('uses each deployment configuration once and refreshes the tool protocol on
   assert.deepEqual(lookups, ['azure', 'mistral']);
 });
 
+test('Foundation preserves rejected Claude stop reasons and late Bedrock usage', async (t) => {
+  const model = 'anthropic--claude-5.6-sonnet';
+  const { usage, records } = captureUsage();
+  const metrics = {
+    'amazon-bedrock-invocationMetrics': {
+      inputTokenCount: 6,
+      outputTokenCount: 9,
+    },
+  };
+  mockHttp(t, (url) => {
+    if (url.pathname === '/v2/lm/deployments') {
+      return Response.json({ resources: [deployment(model, 'claude')] });
+    }
+    if (url.pathname.endsWith('/invoke')) {
+      return Response.json({
+        content: [],
+        stop_reason: 'refusal',
+        stop_details: { category: 'safety' },
+        ...metrics,
+      });
+    }
+    return sse(
+      sseFrames(
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'schema_enforcement_failed' },
+        },
+        { type: 'message_stop', ...metrics },
+      ),
+    );
+  });
+  const llm = provider(model, { usage, maxTokens: 300 });
+  const chat = await llm.chat(messages);
+  assert.deepEqual(chat.providerStop, {
+    reason: 'refusal',
+    refusalCategory: 'safety',
+  });
+  const stream = await collect(llm.streamChat(messages));
+  assert.equal(stream[0].providerStop?.reason, 'schema_enforcement_failed');
+  assert.equal(records.length, 2);
+  for (const record of records) {
+    assert.ok(record.kind === 'llm.call');
+    assert.equal(record.outcome, 'error');
+    assert.equal(record.errorCode, 'LLM_RESPONSE_ERROR');
+    assert.equal(record.inputTokens, 6);
+    assert.equal(record.outputTokens, 9);
+  }
+});
+
+test('Foundation applies Claude effort to Bedrock JSON and streams and merges thinking usage with metrics', async (t) => {
+  const model = 'anthropic--claude-5.6-sonnet';
+  const metrics = {
+    'amazon-bedrock-invocationMetrics': {
+      inputTokenCount: 6,
+      outputTokenCount: 9,
+    },
+  };
+  const usage = { output_tokens_details: { thinking_tokens: 5 } };
+  const bodies: object[] = [];
+  mockHttp(t, (url, init) => {
+    if (url.pathname === '/v2/lm/deployments') {
+      return Response.json({ resources: [deployment(model, 'claude')] });
+    }
+    bodies.push(bodyOf(init));
+    if (url.pathname.endsWith('/invoke')) {
+      return Response.json({
+        content: [],
+        stop_reason: 'end_turn',
+        usage,
+        ...metrics,
+      });
+    }
+    return sse(
+      sseFrames(
+        {
+          type: 'message_start',
+          message: { usage: { input_tokens: 6, output_tokens: 1 } },
+        },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage },
+        { type: 'message_stop', ...metrics },
+      ),
+    );
+  });
+  const llm = provider(model, {
+    maxTokens: 300,
+    reasoningEffort: 'high',
+    temperature: 0.3,
+    promptCaching: false,
+  });
+  const chat = await llm.chat(messages, tools, { topP: 0.8 });
+  const stream = await collect(
+    llm.streamChat(messages, tools, { reasoningEffort: 'xhigh', topP: 0.9 }),
+  );
+  const expected = {
+    promptTokens: 6,
+    completionTokens: 9,
+    totalTokens: 15,
+    reasoningTokens: 5,
+  };
+  assert.deepEqual(chat.usage, expected);
+  assert.deepEqual(
+    stream.map((chunk) => chunk.usage).reduce(addTokenUsage, undefined),
+    expected,
+  );
+  const base = {
+    anthropic_version: 'bedrock-2023-05-31',
+    max_tokens: 300,
+    system: 'Keep it short.',
+    messages: [messages[1]],
+    tools: [{ name: 'lookup', input_schema: { type: 'object' } }],
+  };
+  assert.deepEqual(bodies, [
+    { ...base, output_config: { effort: 'high' } },
+    { ...base, output_config: { effort: 'xhigh' } },
+  ]);
+  await assert.rejects(
+    llm.chat(messages, tools, { reasoningEffort: 'minimal' }),
+    (error) =>
+      error instanceof LlmError &&
+      error.code === 'INVALID_REASONING_EFFORT' &&
+      error.message.includes(model),
+  );
+  assert.equal(bodies.length, 2);
+});
+
 test('Anthropic chat sends Bedrock messages, remaps historical tools and controls cache breakpoints', async (t) => {
   let calls = 0;
   const { records, usage } = captureUsage();

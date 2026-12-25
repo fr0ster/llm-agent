@@ -164,6 +164,13 @@ export class LlmReranker implements IReranker {
         usage: options?.usage?.with({ role: 'rerank' }),
       });
       if (!res.ok) {
+        if (res.error.usage)
+          this._logUsage(
+            messages,
+            { content: '', usage: res.error.usage },
+            started,
+            options,
+          );
         return {
           ok: false,
           error:
@@ -194,7 +201,7 @@ export class LlmReranker implements IReranker {
   /** Never throws: a failing logger must not turn a good rerank into an error. */
   private _logUsage(
     messages: Array<{ content: string }>,
-    reply: LlmResponse,
+    reply: Pick<LlmResponse, 'usage' | 'content'>,
     started: number,
     options?: CallOptions,
   ): void {

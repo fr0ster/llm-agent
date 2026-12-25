@@ -7,6 +7,7 @@ import {
   type ILlm,
   type IToolsRagHandle,
   type IUsageRecorder,
+  LlmError,
   startOperation,
   TokenLedger,
   type UsageContext,
@@ -80,6 +81,47 @@ function context(usage: IUsageRecorder): ICoordinatorContext {
     usage,
   };
 }
+
+test('self dispatch counts accepted and rejected rounds once each', async () => {
+  const seen: number[] = [];
+  const usage = { promptTokens: 2, completionTokens: 1, totalTokens: 3 };
+  const llm = new LoggingLlm(
+    {
+      async chat(messages) {
+        if (messages.at(-1)?.role !== 'tool') {
+          return {
+            ok: true,
+            value: {
+              content: '',
+              finishReason: 'tool_calls',
+              toolCalls: [{ id: 'tc', name: 'read', arguments: {} }],
+              usage,
+            },
+          };
+        }
+        const error = new LlmError('refusal', 'LLM_RESPONSE_ERROR');
+        error.usage = { promptTokens: 5, completionTokens: 2, totalTokens: 7 };
+        return { ok: false, error };
+      },
+      streamChat() {
+        assert.fail('unexpected stream');
+      },
+    },
+    (u) => seen.push(u.totalTokens),
+  );
+  const result = await new SelfDispatch(llm).dispatch(
+    { id: 's', goal: 'task', status: 'pending' },
+    {
+      ...context(recorder()),
+      selectedTools: [{ name: 'read', description: 'Read', inputSchema: {} }],
+      callTool: async () => 'done',
+    },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'refusal');
+  assert.equal(result.usage?.totalTokens, 10);
+  assert.deepEqual(seen, [3, 7]);
+});
 
 test('coordinator LLM boundaries forward recorders with their component roles', async () => {
   const inputs: UsageInput[] = [];

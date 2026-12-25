@@ -8,15 +8,20 @@ import {
   MODEL_CONTEXT_EXCEEDED,
   type ShapeMessage,
 } from '@mcp-abap-adt/llm-agent';
+import { resolveModelOptions } from './model-capabilities.js';
 
 export interface AnthropicUsage {
   input_tokens?: number;
   output_tokens?: number;
+  output_tokens_details?: { thinking_tokens?: number };
   cache_read_input_tokens?: number;
   cache_creation_input_tokens?: number;
 }
 
-function normalizedUsage(usage: AnthropicUsage) {
+function normalizedUsage(
+  usage: AnthropicUsage,
+  reasoningTokens = usage.output_tokens_details?.thinking_tokens,
+) {
   const promptTokens =
     (usage.input_tokens ?? 0) +
     (usage.cache_read_input_tokens ?? 0) +
@@ -26,6 +31,7 @@ function normalizedUsage(usage: AnthropicUsage) {
     promptTokens,
     completionTokens,
     totalTokens: promptTokens + completionTokens,
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
     ...(usage.cache_read_input_tokens !== undefined
       ? { cachedInputTokens: usage.cache_read_input_tokens }
       : {}),
@@ -98,6 +104,9 @@ function normalizeStopReason(
   reason: string | null | undefined,
 ): string | undefined {
   switch (reason) {
+    case 'refusal':
+    case 'schema_enforcement_failed':
+      return 'error';
     case 'tool_use':
       return 'tool_calls';
     case 'max_tokens':
@@ -275,6 +284,10 @@ export function requestBody(
   options: LLMCallOptions & { maxTokens: number },
   provider: 'anthropic' | 'bedrock',
 ) {
+  const { effort, adaptive, sampling } = resolveModelOptions(
+    options.model ?? '',
+    options.reasoningEffort,
+  );
   const sentTools: WireTool[] = formatTools(
     (tools ?? []) as ToolDefinition[],
     sent,
@@ -284,15 +297,18 @@ export function requestBody(
     messages: sent,
     ...(system !== undefined ? { system } : {}),
     max_tokens: options.maxTokens,
-    ...(options.temperature !== undefined
+    ...(effort !== undefined ? { output_config: { effort } } : {}),
+    ...(adaptive ? { thinking: { type: 'adaptive' as const } } : {}),
+    ...(sampling && options.temperature !== undefined
       ? { temperature: options.temperature }
       : {}),
-    ...(options.topP !== undefined ? { top_p: options.topP } : {}),
+    ...(sampling && options.topP !== undefined ? { top_p: options.topP } : {}),
     ...(options.stop ? { stop_sequences: options.stop } : {}),
     ...(sentTools.length
       ? {
           tools: sentTools,
-          ...(!tools?.length ? { tool_choice: { type: 'none' } } : {}),
+          // Live tools use the API's default auto. Historical tools are never callable.
+          ...(!tools?.length ? { tool_choice: { type: 'none' as const } } : {}),
         }
       : {}),
     ...(options.promptCaching !== false
@@ -366,9 +382,29 @@ export function shapeMessages(
   ];
 }
 
-export interface AnthropicChatResponse extends AnthropicErrorResponse {
-  content: ContentBlock[];
+interface AnthropicStop {
   stop_reason?: string | null;
+  stop_details?: { category?: string | null } | null;
+}
+
+function mapFinish(stop?: AnthropicStop) {
+  const reason = stop?.stop_reason;
+  const finishReason = normalizeStopReason(reason);
+  if (finishReason !== 'error' || !reason) return { finishReason };
+  const category = reason === 'refusal' && stop?.stop_details?.category;
+  return {
+    finishReason,
+    providerStop: {
+      reason,
+      ...(category ? { refusalCategory: category } : {}),
+    },
+  };
+}
+
+export interface AnthropicChatResponse
+  extends AnthropicErrorResponse,
+    AnthropicStop {
+  content: ContentBlock[];
   usage?: AnthropicUsage;
 }
 
@@ -376,11 +412,10 @@ export interface AnthropicStreamEvent extends AnthropicErrorResponse {
   type?: string;
   index?: number;
   content_block?: ContentBlock;
-  delta?: {
+  delta?: AnthropicStop & {
     type?: string;
     text?: string;
     partial_json?: string;
-    stop_reason?: string | null;
   };
   message?: { usage?: AnthropicUsage };
   usage?: AnthropicUsage;
@@ -390,9 +425,10 @@ export function chatResponse(
   raw: AnthropicChatResponse,
   options?: { defaultToolInput?: boolean },
 ): LLMResponse {
+  const finish = mapFinish(raw);
   const toolCalls: NonNullable<LLMResponse['toolCalls']> = [];
   let textContent = '';
-  for (const block of raw.content) {
+  for (const block of finish.finishReason === 'error' ? [] : raw.content) {
     if (block.type === 'text') textContent += block.text;
     if (block.type === 'tool_use') {
       toolCalls.push({
@@ -407,7 +443,7 @@ export function chatResponse(
   }
   return {
     content: textContent,
-    finishReason: normalizeStopReason(raw.stop_reason),
+    ...finish,
     ...(toolCalls.length ? { toolCalls } : {}),
     raw,
     usage: raw.usage ? normalizedUsage(raw.usage) : undefined,
@@ -492,7 +528,13 @@ export class AnthropicStreamMapper {
     let usage: LLMResponse['usage'];
     if (currentUsage || fallbackUsage) {
       const previous = this.usage;
+      const previousThinking = previous.output_tokens_details?.thinking_tokens;
+      const thinking = cumulativeCount(
+        previousThinking,
+        currentUsage?.output_tokens_details?.thinking_tokens,
+      );
       const merged = {
+        output_tokens_details: { thinking_tokens: thinking },
         input_tokens: cumulativeCount(
           previous.input_tokens,
           currentUsage?.input_tokens,
@@ -534,8 +576,12 @@ export class AnthropicStreamMapper {
           previous.cache_creation_input_tokens,
         ),
       };
-      if (Object.values(increase).some((count) => (count ?? 0) > 0))
-        usage = normalizedUsage(increase);
+      const reasoningTokens = tokenDelta(thinking, previousThinking);
+      if (
+        (reasoningTokens ?? 0) > 0 ||
+        Object.values(increase).some((count) => (count ?? 0) > 0)
+      )
+        usage = normalizedUsage(increase, reasoningTokens);
     }
 
     const response = { content: '', raw, ...(usage ? { usage } : {}) };
@@ -588,7 +634,7 @@ export class AnthropicStreamMapper {
     if (eventType === 'message_delta') {
       return {
         ...response,
-        finishReason: normalizeStopReason(delta?.stop_reason),
+        ...mapFinish(delta),
         usage,
       };
     }

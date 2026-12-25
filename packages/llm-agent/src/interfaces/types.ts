@@ -11,6 +11,7 @@ import type {
   Message,
   PromptCacheOptions,
   ProviderOutput,
+  ProviderStop,
   ReasoningEffort,
 } from '../types.js';
 import type { StepStatus } from './adaptive-plan.js';
@@ -152,6 +153,7 @@ export interface LlmStreamChunk {
   status?: StepStatus;
   toolCalls?: StreamToolCall[];
   finishReason?: LlmFinishReason;
+  providerStop?: ProviderStop;
   /** Cooperative termination, independent of the provider finish reason. */
   stopped?: true;
   usage?: LlmUsage & {
@@ -192,6 +194,9 @@ export const MODEL_CONTEXT_EXCEEDED = 'MODEL_CONTEXT_EXCEEDED';
 export const EMBEDDING_CONTEXT_EXCEEDED = 'EMBEDDING_CONTEXT_EXCEEDED';
 
 export class LlmError extends SmartAgentError {
+  declare providerStop?: ProviderStop;
+  declare usage?: LlmUsage;
+
   constructor(message: string, code = 'LLM_ERROR') {
     super(message, code);
     this.name = 'LlmError';

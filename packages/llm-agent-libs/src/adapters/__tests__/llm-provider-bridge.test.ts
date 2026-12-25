@@ -8,10 +8,13 @@ import type {
   Message,
   ProviderOutput,
 } from '@mcp-abap-adt/llm-agent';
+import { LlmError } from '@mcp-abap-adt/llm-agent';
 import { SmartAgent } from '../../agent.js';
+import { llmWithChatUsage } from '../../logger/llm-call-usage.js';
 import {
   makeAssembler,
   makeDefaultDeps,
+  makeMcpClient,
   testCallOptions,
 } from '../../testing/index.js';
 import { LlmAdapter } from '../llm-adapter.js';
@@ -100,6 +103,123 @@ describe('LlmProviderBridge — streaming tool_calls aggregation (#119)', () => 
     );
   });
 });
+
+test('non-streaming refusal reports its category and records the failed call once', async () => {
+  const provider: LLMProvider = {
+    async chat() {
+      return {
+        content: '',
+        finishReason: 'error',
+        raw: {
+          stop_reason: 'refusal',
+          stop_details: { category: 'safety' },
+          usage: { input_tokens: 3, output_tokens: 5 },
+        },
+      };
+    },
+    streamChat() {
+      assert.fail('unexpected stream');
+    },
+  };
+  const adapter = new LlmAdapter(new LlmProviderBridge(provider), {
+    model: 'claude-sonnet-5-6',
+  });
+  const result = await llmWithChatUsage(adapter, 'planner').chat([]);
+  assert.ok(!result.ok);
+  assert.ok(result.error instanceof LlmError);
+  assert.equal(result.error.code, 'LLM_RESPONSE_ERROR');
+  assert.match(result.error.message, /refusal.*safety/);
+  assert.deepEqual(result.error.providerStop, {
+    reason: 'refusal',
+    refusalCategory: 'safety',
+  });
+  assert.equal(result.error.usageCalls?.length, 1);
+  const [call] = result.error.usageCalls;
+  assert.equal(call.totalTokens, 8);
+  assert.equal(call.model, 'claude-sonnet-5-6');
+  assert.equal(call.component, 'planner');
+});
+
+test('rejects a normalized error even without a raw provider payload', async () => {
+  const provider: LLMProvider = {
+    async chat() {
+      return {
+        content: '',
+        finishReason: 'error',
+        providerStop: { reason: 'policy_blocked' },
+      };
+    },
+    streamChat() {
+      assert.fail('unexpected stream');
+    },
+  };
+  const result = await new LlmAdapter(new LlmProviderBridge(provider)).chat([]);
+  assert.ok(!result.ok);
+  assert.equal(result.error.code, 'LLM_RESPONSE_ERROR');
+  assert.match(result.error.message, /policy_blocked/);
+});
+
+for (const reason of ['refusal', 'schema_enforcement_failed', 'error']) {
+  test(`rejects ${reason} without reconstructing or dispatching discarded calls`, async () => {
+    const calls = [{ index: 0, id: 'tc', name: 'Lookup', arguments: '{}' }];
+    const providerStop =
+      reason === 'refusal' ? { reason, refusalCategory: 'safety' } : { reason };
+    const usage = {
+      promptTokens: 2,
+      completionTokens: 4,
+      totalTokens: 6,
+      reasoningTokens: 3,
+    };
+    const provider: LLMProvider = {
+      async chat() {
+        return {
+          content: 'invalid',
+          usage,
+          raw: {
+            stop_reason: reason,
+            content: [
+              { type: 'tool_use', id: 'tc', name: 'Lookup', input: {} },
+            ],
+          },
+        };
+      },
+      async *streamChat() {
+        yield { content: '', toolCalls: calls };
+        yield { content: '', finishReason: 'error', providerStop, usage };
+        yield {
+          content: '',
+          usage: { promptTokens: 0, completionTokens: 1, totalTokens: 1 },
+        };
+      },
+    };
+    const llm = new LlmAdapter(new LlmProviderBridge(provider));
+    const response = await llm.chat([]);
+    assert.ok(!response.ok);
+    assert.ok(response.error instanceof LlmError);
+    assert.equal(response.error.code, 'LLM_RESPONSE_ERROR');
+    assert.equal(response.error.providerStop?.reason, reason);
+    assert.deepEqual(response.error.usage, usage);
+    const client = makeMcpClient([
+      { name: 'Lookup', description: 'Look up', inputSchema: {} },
+    ]);
+    const { deps } = makeDefaultDeps({ mcpClients: [client] });
+    deps.mainLlm = llm;
+    const result = await new SmartAgent(deps, {}).process(
+      'Look up the result.',
+      testCallOptions(),
+    );
+    assert.equal(client.callCount, 0);
+    assert.ok(!result.ok);
+    assert.ok(result.error instanceof LlmError);
+    assert.equal(result.error.code, 'LLM_RESPONSE_ERROR');
+    assert.deepEqual(result.error.providerStop, providerStop);
+    assert.ok(result.error.message.includes(reason));
+    if (reason === 'refusal') assert.match(result.error.message, /safety/);
+    assert.equal(result.error.usageCalls?.length, 1);
+    assert.equal(result.error.usageCalls[0].totalTokens, 7);
+    assert.equal(result.error.usageCalls[0].reasoningTokens, 3);
+  });
+}
 
 test('carries provider output and reasoning effort through an agent tool round', async () => {
   const providerOutput: ProviderOutput = {
