@@ -12,6 +12,9 @@ function adapterThatThrows(err: unknown): McpClientAdapter {
     listTools: async () => {
       throw err;
     },
+    listToolsVersioned: async () => {
+      throw err;
+    },
     ping: async () => {
       throw err;
     },

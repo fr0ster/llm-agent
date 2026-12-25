@@ -34,13 +34,12 @@ export class McpClientAdapter implements IMcpClient {
   async listTools(options?: CallOptions): Promise<Result<McpTool[], McpError>> {
     // The server announces changes with notifications/tools/list_changed; the
     // wrapper counts them, so no subscription keeps this adapter alive.
-    const version = this.client.getToolsListVersion();
-    if (this.toolsCache?.version === version) {
+    if (this.toolsCache?.version === this.client.getToolsListVersion()) {
       return { ok: true, value: this.toolsCache.tools };
     }
     try {
-      const raw = await withAbort(
-        this.client.listTools(),
+      const { tools: raw, version: listed } = await withAbort(
+        this.client.listToolsVersioned(),
         options?.signal,
         () => new McpError('Aborted', 'ABORTED'),
       );
@@ -51,9 +50,10 @@ export class McpClientAdapter implements IMcpClient {
         inputSchema: t.inputSchema ?? {},
       }));
 
-      // A change announced during the fetch leaves a stale version, so the
-      // next call fetches again.
-      this.toolsCache = { tools, version };
+      // Keyed by the version the wrapper fetched the list under: a change
+      // announced during the fetch, or a list kept from before a failed
+      // refresh, leaves the cache stale and the next call fetches again.
+      this.toolsCache = { tools, version: listed };
       return { ok: true, value: tools };
     } catch (err) {
       return { ok: false, error: contextExceededError(err) ?? toMcpError(err) };

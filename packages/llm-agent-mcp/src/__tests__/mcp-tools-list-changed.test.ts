@@ -68,6 +68,42 @@ describe('tools/list_changed', () => {
       await server.close();
     }
   });
+
+  it('a list kept from before a failed refresh keeps its old version', async () => {
+    const server = await startServer();
+    const wrapper = new MCPClientWrapper({
+      transport: 'stream-http',
+      url: server.url,
+    });
+    try {
+      await wrapper.connect();
+      assert.deepEqual(
+        await wrapper.listToolsVersioned().then((r) => r.version),
+        0,
+      );
+      const announced = new Promise<void>((resolve) => {
+        const stop = wrapper.onToolsListChanged(() => {
+          stop();
+          resolve();
+        });
+      });
+      server.mcp.registerTool('Second', {}, async () => ({ content: [] }));
+      await announced;
+      await server.close();
+
+      // The refresh and the reconnect fail; the wrapper falls back to the
+      // list it fetched before the change, under that list's version.
+      const kept = await wrapper.listToolsVersioned();
+      assert.deepEqual(
+        kept.tools.map((t) => t.name),
+        ['First'],
+      );
+      assert.equal(kept.version, 0);
+      assert.equal(wrapper.getToolsListVersion(), 1);
+    } finally {
+      await wrapper.disconnect();
+    }
+  });
 });
 
 describe('McpClientAdapter tool cache', () => {
@@ -91,7 +127,8 @@ describe('McpClientAdapter tool cache', () => {
       return this.version;
     }
 
-    override async listTools() {
+    override async listToolsVersioned() {
+      const version = this.version;
       const seen = this.current;
       if (this.release === undefined && !this.released) {
         const held = new Promise<void>((resolve) => {
@@ -100,7 +137,7 @@ describe('McpClientAdapter tool cache', () => {
         this.markStarted();
         await held;
       }
-      return seen;
+      return { tools: seen, version };
     }
 
     change(next: Array<{ name: string }>): void {

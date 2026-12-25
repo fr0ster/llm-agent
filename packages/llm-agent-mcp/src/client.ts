@@ -246,6 +246,8 @@ export class MCPClientWrapper {
   private sessionId?: string;
   private readonly toolsListListeners = new Set<() => void>();
   private toolsListVersion = 0;
+  /** The `toolsListVersion` under which `tools` was last fetched. */
+  private listedToolsVersion = 0;
 
   constructor(config: MCPClientConfig) {
     this.config = config;
@@ -473,11 +475,13 @@ export class MCPClientWrapper {
       if (!this.client) {
         await this.connect();
       }
+      const version = this.toolsListVersion;
       const response = await this.client?.listTools();
       if (!response) {
         throw new Error('MCP listTools returned no response');
       }
       this.tools = response.tools || [];
+      this.listedToolsVersion = version;
       return this.tools;
     };
 
@@ -501,6 +505,23 @@ export class MCPClientWrapper {
         return this.tools; // Return cached tools if reconnect fails
       }
     }
+  }
+
+  /**
+   * The tool list with the `getToolsListVersion()` it was fetched under. A
+   * list kept from before a failed refresh carries its own older version, and
+   * a list this wrapper did not store (one replaced meanwhile) carries -1, so
+   * a cache keyed by the version never takes either for the current one.
+   */
+  async listToolsVersioned(): Promise<{
+    tools: McpToolDef[];
+    version: number;
+  }> {
+    const tools = await this.listTools();
+    return {
+      tools,
+      version: tools === this.tools ? this.listedToolsVersion : -1,
+    };
   }
 
   /**

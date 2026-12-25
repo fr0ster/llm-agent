@@ -13,8 +13,17 @@ function makeClient(overrides: {
   listTools?: () => Promise<unknown[]>;
   callTool?: (tc: ToolCall) => Promise<ToolResult>;
 }): MCPClientWrapper {
+  const { listTools } = overrides;
   return {
     getToolsListVersion: () => 0,
+    ...(listTools
+      ? {
+          listToolsVersioned: async () => ({
+            tools: await listTools(),
+            version: 0,
+          }),
+        }
+      : {}),
     ...overrides,
   } as unknown as MCPClientWrapper;
 }
