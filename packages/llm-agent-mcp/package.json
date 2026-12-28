@@ -1,6 +1,6 @@
 {
   "name": "@mcp-abap-adt/llm-agent-mcp",
-  "version": "30.10.9",
+  "version": "30.10.10",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
